@@ -361,7 +361,7 @@ impl std::fmt::Display for SignedTrackTicks {
 #[derive(Debug)]
 pub(crate) struct TrackElement {
     pub(crate) number: NonZeroU64,
-    pub(crate) uid: NonZeroU64,
+    pub(crate) uid: Option<NonZeroU64>,
     pub(crate) lang: String,
     pub(crate) lang_bcp47: Option<String>,
     pub(crate) codec_id: String,
@@ -536,9 +536,13 @@ impl EbmlElement<MkvSchema> for TrackElement {
             flags |= TrackFlags::DEFAULT;
         }
 
+        if uid.is_none() {
+            log::warn!("missing track uid, track gets no tags by uid");
+        }
+
         Ok(Self {
             number: number.ok_or(EbmlError::ElementError("mkv: missing track number"))?,
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing track uid"))?,
+            uid,
             lang,
             lang_bcp47,
             codec_id: codec_id.ok_or(EbmlError::ElementError("mkv: missing codec id"))?,
@@ -995,7 +999,9 @@ impl EbmlElement<MkvSchema> for TracksElement {
 impl TracksElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
         self.tracks.iter().for_each(|track| {
-            target_tags.insert(TargetUid::Track(track.uid.get()), Default::default());
+            if let Some(uid) = track.uid {
+                target_tags.insert(TargetUid::Track(uid.get()), Default::default());
+            }
         })
     }
 }

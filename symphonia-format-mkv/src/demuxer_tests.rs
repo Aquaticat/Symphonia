@@ -491,3 +491,136 @@ fn a_refused_seek_keeps_queued_frames() {
     let after = reader.next_packet().expect("a packet").expect("a packet");
     assert_eq!(after.pts.get(), expected.pts.get(), "a queued frame was dropped by a refused seek");
 }
+
+fn vint_len(first: u8) -> usize {
+    let mut mask = 0x80u8;
+    let mut len = 1;
+    while first & mask == 0 && len < 8 {
+        mask >>= 1;
+        len += 1;
+    }
+    len
+}
+
+fn vint_value(bytes: &[u8]) -> u64 {
+    let len = vint_len(bytes[0]);
+    let mut value = u64::from(bytes[0]) & u64::from(((1u16 << (8 - len)) - 1) as u8);
+    for byte in &bytes[1..len] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    value
+}
+
+fn is_master(id: &[u8]) -> bool {
+    matches!(
+        id,
+        [0x1a, 0x45, 0xdf, 0xa3]
+            | [0x18, 0x53, 0x80, 0x67]
+            | [0x15, 0x49, 0xa9, 0x66]
+            | [0x16, 0x54, 0xae, 0x6b]
+            | [0xae]
+            | [0xe1]
+            | [0xe0]
+            | [0x11, 0x4d, 0x9b, 0x74]
+            | [0x4d, 0xbb]
+            | [0x1c, 0x53, 0xbb, 0x6b]
+            | [0xbb]
+            | [0xb7]
+            | [0x12, 0x54, 0xc3, 0x67]
+            | [0x73, 0x73]
+            | [0x67, 0xc8]
+            | [0x63, 0xc0]
+            | [0x19, 0x41, 0xa4, 0x69]
+            | [0x61, 0xa7]
+            | [0x10, 0x43, 0xa7, 0x70]
+            | [0x45, 0xb9]
+            | [0xb6]
+            | [0x80]
+            | [0x45, 0x20]
+            | [0xa0]
+    )
+}
+
+fn void_in_range(
+    data: &mut [u8],
+    start: usize,
+    end: usize,
+    target: &[u8],
+    all: bool,
+) -> bool {
+    let mut pos = start;
+    let mut found = false;
+    while pos < end {
+        let id_len = vint_len(data[pos]);
+        if pos + id_len > end {
+            break;
+        }
+        let id = data[pos..pos + id_len].to_vec();
+        if pos + id_len >= end {
+            break;
+        }
+        let size_len = vint_len(data[pos + id_len]);
+        if pos + id_len + size_len > end {
+            break;
+        }
+        let size = vint_value(&data[pos + id_len..pos + id_len + size_len]) as usize;
+        let data_start = pos + id_len + size_len;
+        let next = data_start + size;
+        if next > end {
+            break;
+        }
+        if id == target {
+            let total = next - pos;
+            assert!(total >= 9, "element too small to void");
+            data[pos] = 0xec;
+            data[pos + 1] = 0x01;
+            let payload = (total - 9) as u64;
+            for index in 0..7 {
+                data[pos + 2 + index] = ((payload >> ((6 - index) * 8)) & 0xff) as u8;
+            }
+            for byte in &mut data[pos + 9..next] {
+                *byte = 0;
+            }
+            found = true;
+            if !all {
+                return true;
+            }
+        }
+        else if is_master(&id) {
+            if void_in_range(data, data_start, next, target, all) {
+                found = true;
+                if !all {
+                    return true;
+                }
+            }
+        }
+        pos = next;
+    }
+    found
+}
+
+fn void_all(bytes: &mut [u8], id: &[u8]) {
+    assert!(void_in_range(bytes, 0, bytes.len(), id, true), "element to void not found");
+}
+
+fn sound_layout(cues: Cues) -> Layout {
+    Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1, timestamp_scale: 1_000_000 }
+}
+
+fn opens_and_sounds(bytes: &[u8]) {
+    let mut reader = open_bytes(bytes);
+    let mut packets = 0;
+    while let Some(packet) = reader.next_packet().expect("a packet or the end") {
+        if packet.track_id == 1 {
+            packets += 1;
+        }
+    }
+    assert!(packets > 0, "no sound packet came");
+}
+
+#[test]
+fn mkv_track_without_uid_opens_and_sounds() {
+    let mut file = build(sound_layout(Cues::None)).bytes;
+    void_all(&mut file, &[0x73, 0xc5]);
+    opens_and_sounds(&file);
+}
