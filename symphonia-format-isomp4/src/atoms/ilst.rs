@@ -534,8 +534,18 @@ fn add_rating_tag<R: ReadAtom>(
 fn add_freeform_tag<R: ReadAtom>(
     iter: &mut AtomIterator<R>,
     builder: &mut MetadataBuilder,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let tag = iter.read_atom::<MetaTagAtom>()?;
+
+    let is_itunsmpb =
+        tag.name.as_ref().is_some_and(|name| name.value.trim().eq_ignore_ascii_case("iTunSMPB"));
+
+    let itunsmpb = if is_itunsmpb {
+        tag.values.first().map(|value| String::from_utf8_lossy(&value.data).into_owned())
+    }
+    else {
+        None
+    };
 
     // A user-defined tag should only have 1 value.
     for value_atom in tag.values.iter() {
@@ -549,7 +559,7 @@ fn add_freeform_tag<R: ReadAtom>(
         }
     }
 
-    Ok(())
+    Ok(itunsmpb)
 }
 
 /// Metadata tag data atom.
@@ -736,11 +746,14 @@ macro_rules! map_std_uint {
 pub struct IlstAtom {
     /// Metadata revision.
     pub metadata: MetadataRevision,
+    /// The iTunSMPB gapless playback comment, if present.
+    pub itunsmpb: Option<String>,
 }
 
 impl Atom for IlstAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut mb = MetadataBuilder::new(ISOMP4_METADATA_INFO);
+        let mut itunsmpb = None;
 
         while let Some(header) = it.next_header()? {
             // Ignore standard atoms, check if other is a metadata atom.
@@ -925,7 +938,11 @@ impl Atom for IlstAtom {
                     add_generic_tag(it, &mut mb, map_std_str!(StandardTag::Writer))?
                 }
                 // Free-form tag atom.
-                AtomType::FreeFormTag => add_freeform_tag(it, &mut mb)?,
+                AtomType::FreeFormTag => {
+                    if let Some(value) = add_freeform_tag(it, &mut mb)? {
+                        itunsmpb = Some(value);
+                    }
+                }
                 // Completely unknown tag atom.
                 AtomType::Other(atom_type) => {
                     debug!("unknown metadata sub-atom {atom_type:x?}");
@@ -937,7 +954,7 @@ impl Atom for IlstAtom {
             }
         }
 
-        Ok(IlstAtom { metadata: mb.build() })
+        Ok(IlstAtom { metadata: mb.build(), itunsmpb })
     }
 }
 

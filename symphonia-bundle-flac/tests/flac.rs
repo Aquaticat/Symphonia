@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use symphonia_bundle_flac::{FlacDecoder, FlacReader};
-use symphonia_core::checksum::{Crc8Ccitt, Crc16Ansi};
+use symphonia_core::checksum::{Crc8Ccitt, Crc16Ansi, Md5};
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::{
     AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_FLAC,
@@ -375,4 +375,46 @@ fn decode_old_variable_block_size_headers() {
 
     let packet = reader.next_packet().unwrap().unwrap();
     assert_eq!(packet.pts, Timestamp::new(16));
+}
+
+#[test]
+fn decode_gapless_trims_packet_after_md5() {
+    let samples = [1i64, 2, 3, 4];
+    let header = frame_header(4, 0, 0x4, false, 0);
+
+    let mut bw = BitWriter::new();
+    write_verbatim_subframe(&mut bw, 16, &samples);
+    let frame = finish_frame(header, bw);
+
+    let mut raw = Vec::new();
+    for sample in samples {
+        raw.extend_from_slice(&(sample as i16).to_le_bytes());
+    }
+
+    let mut md5 = Md5::default();
+    md5.process_buf_bytes(&raw);
+    let mut block = stream_info_block(16, 1, 44_100);
+    block[18..34].copy_from_slice(&md5.md5());
+
+    let mut params = AudioCodecParameters::new();
+    params.for_codec(CODEC_ID_FLAC).with_extra_data(block.into_boxed_slice());
+
+    let mut packet = Packet::new(0, Timestamp::ZERO, Duration::new(4), frame);
+    packet.trim_start = Duration::new(1);
+    packet.trim_end = Duration::new(1);
+
+    let opts = AudioDecoderOptions::default().verify(true).gapless(false);
+    let mut decoder = FlacDecoder::try_new(&params, &opts).unwrap();
+    let audio = decoder.decode(&packet).unwrap();
+    assert_eq!(audio.frames(), 4);
+    assert_eq!(decoder.finalize().verify_ok, Some(true));
+
+    let opts = AudioDecoderOptions::default().verify(true).gapless(true);
+    let mut decoder = FlacDecoder::try_new(&params, &opts).unwrap();
+    let audio = decoder.decode(&packet).unwrap();
+    assert_eq!(audio.frames(), 2);
+    let mut out = vec![0i32; audio.samples_interleaved()];
+    audio.copy_to_slice_interleaved(&mut out);
+    assert_eq!(out, vec![2i32 << 16, 3i32 << 16]);
+    assert_eq!(decoder.finalize().verify_ok, Some(true));
 }

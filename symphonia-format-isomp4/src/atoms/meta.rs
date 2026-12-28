@@ -16,6 +16,8 @@ use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, IlstAtom, ReadAtom,
 pub struct MetaAtom {
     /// Metadata revision.
     pub metadata: Option<MetadataRevision>,
+    /// The iTunSMPB gapless playback comment, if present.
+    pub itunsmpb: Option<String>,
 }
 
 impl Debug for MetaAtom {
@@ -37,17 +39,20 @@ impl Atom for MetaAtom {
         let (_, _) = it.read_extended_header()?;
 
         let mut metadata = None;
+        let mut itunsmpb = None;
 
         while let Some(header) = it.next_header()? {
             match header.atom_type {
                 AtomType::MetaList => {
-                    metadata = Some(it.read_atom::<IlstAtom>()?.metadata);
+                    let mut ilst = it.read_atom::<IlstAtom>()?;
+                    itunsmpb = ilst.itunsmpb.take();
+                    metadata = Some(ilst.metadata);
                 }
                 // TODO: Support country and language lists.
                 _ => (),
             }
         }
 
-        Ok(MetaAtom { metadata })
+        Ok(MetaAtom { metadata, itunsmpb })
     }
 }
