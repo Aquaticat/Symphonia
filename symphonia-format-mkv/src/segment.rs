@@ -2053,7 +2053,10 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
                     is_ordered = it.read_u64_default(0)? == 1;
                 }
                 MkvElement::EditionDisplay => {
-                    display.push(it.read_master_element::<EditionDisplayElement>()?)
+                    let item = it.read_master_element::<EditionDisplayElement>()?;
+                    if item.name.is_some() {
+                        display.push(item);
+                    }
                 }
                 MkvElement::ChapterAtom => {
                     let chapter = it.read_master_element::<ChapterAtomElement>()?;
@@ -2106,7 +2109,7 @@ impl EditionEntryElement {
                 sub_fields.push(RawTagSubField::new(EDITION_TITLE_LANGUAGE_BCP47, lang));
             }
 
-            let title = Arc::new(display.name);
+            let title = Arc::new(display.name.unwrap_or_default());
 
             let raw = RawTag::new_with_sub_fields(
                 "ChapString",
@@ -2132,7 +2135,7 @@ impl EditionEntryElement {
 
 #[derive(Debug)]
 pub(crate) struct EditionDisplayElement {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) lang_bcp47: Option<String>,
 }
 
@@ -2160,10 +2163,11 @@ impl EbmlElement<MkvSchema> for EditionDisplayElement {
             }
         }
 
-        Ok(Self {
-            name: name.ok_or(EbmlError::ElementError("mkv: missing edition display name"))?,
-            lang_bcp47,
-        })
+        if name.is_none() {
+            log::warn!("missing edition display name, leaving out edition display");
+        }
+
+        Ok(Self { name, lang_bcp47 })
     }
 }
 
