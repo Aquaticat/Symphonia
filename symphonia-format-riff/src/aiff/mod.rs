@@ -91,8 +91,10 @@ impl<'s> AiffReader<'s> {
             return unsupported_error("aiff: riff form is not aiff or aifc");
         }
 
-        let mut riff_chunks =
-            ChunksReader::<RiffAiffChunks>::new(Some(u64::from(riff_len - 4)), ByteOrder::BigEndian);
+        let mut riff_chunks = ChunksReader::<RiffAiffChunks>::new(
+            Some(u64::from(riff_len - 4)),
+            ByteOrder::BigEndian,
+        );
 
         // Chunks can be read in any order, so collect them to be processed later.
         let mut comm = None;

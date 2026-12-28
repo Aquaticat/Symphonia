@@ -587,7 +587,6 @@ impl FormatReader for OggReader<'_> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

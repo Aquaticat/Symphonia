@@ -95,7 +95,8 @@ impl<'s> WavReader<'s> {
         // stream is known, do not let a short RIFF length hide chunks that are present in it.
         if let Some(stream_len) = mss.byte_len() {
             let stream_data_len = stream_len.saturating_sub(mss.pos());
-            riff_data_len = Some(riff_data_len.map_or(stream_data_len, |len| len.max(stream_data_len)));
+            riff_data_len =
+                Some(riff_data_len.map_or(stream_data_len, |len| len.max(stream_data_len)));
         }
 
         let mut riff_chunks =
@@ -337,7 +338,6 @@ impl FormatReader for WavReader<'_> {
         self.reader
     }
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -911,15 +911,8 @@ mod tests {
         );
 
         let minf = atom(b"minf", &[full_atom(b"smhd", &[0; 4]), stbl].concat());
-        let mdia = atom(
-            b"mdia",
-            &[
-                full_atom(b"mdhd", &mdhd),
-                full_atom(b"hdlr", &hdlr),
-                minf,
-            ]
-            .concat(),
-        );
+        let mdia =
+            atom(b"mdia", &[full_atom(b"mdhd", &mdhd), full_atom(b"hdlr", &hdlr), minf].concat());
         let trak = atom(b"trak", &[full_atom(b"tkhd", &tkhd), mdia].concat());
         let moov = atom(b"moov", &[full_atom(b"mvhd", &mvhd), trak].concat());
 
@@ -1037,15 +1030,8 @@ mod tests {
         );
 
         let minf = atom(b"minf", &[full_atom(b"smhd", &[0; 4]), stbl].concat());
-        let mdia = atom(
-            b"mdia",
-            &[
-                full_atom(b"mdhd", &mdhd),
-                full_atom(b"hdlr", &hdlr),
-                minf,
-            ]
-            .concat(),
-        );
+        let mdia =
+            atom(b"mdia", &[full_atom(b"mdhd", &mdhd), full_atom(b"hdlr", &hdlr), minf].concat());
         let trak = atom(b"trak", &[full_atom(b"tkhd", &tkhd), mdia].concat());
 
         let mut trex = Vec::new();
@@ -1056,10 +1042,7 @@ mod tests {
         push_u32(&mut trex, 0);
         let mvex = atom(b"mvex", &full_atom(b"trex", &trex));
 
-        let moov = atom(
-            b"moov",
-            &[full_atom(b"mvhd", &mvhd), trak, mvex].concat(),
-        );
+        let moov = atom(b"moov", &[full_atom(b"mvhd", &mvhd), trak, mvex].concat());
 
         let mut file = atom(b"ftyp", &ftyp);
         file.extend_from_slice(&moov);
@@ -1084,10 +1067,7 @@ mod tests {
         assert!(reader.next_packet().unwrap().is_none());
 
         reader
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Timestamp { ts: Timestamp::new(0), track_id: 1 },
-            )
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(0), track_id: 1 })
             .unwrap();
 
         let packet = reader.next_packet().unwrap().unwrap();

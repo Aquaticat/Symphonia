@@ -667,7 +667,8 @@ pub fn append_fact_params(track: &mut Track, fact: &FactChunk) {
 pub fn read_info_chunk(source: &mut MediaSourceStream<'_>, len: u32) -> Result<MetadataRevision> {
     let mut builder = MetadataBuilder::new(WAVE_METADATA_INFO);
 
-    let mut list = ChunksReader::<RiffInfoListChunks>::new(Some(u64::from(len)), ByteOrder::LittleEndian);
+    let mut list =
+        ChunksReader::<RiffInfoListChunks>::new(Some(u64::from(len)), ByteOrder::LittleEndian);
 
     while let Some(RiffInfoListChunks::Info(info)) = list.next(source)? {
         let info = info.parse(source)?;
