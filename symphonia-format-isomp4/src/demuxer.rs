@@ -1058,7 +1058,10 @@ impl FormatReader for IsoMp4Reader<'_> {
             let mut end = trim.and_then(|trim| trim.duration);
 
             if has_shortfall && end.is_none() {
-                end = self.track_states[track_num].media_total.map(Duration::new);
+                // The end of the media, counted from the start of the kept sound like `pts`.
+                end = self.track_states[track_num]
+                    .media_total
+                    .map(|total| Duration::new(total.saturating_sub(delay.get())));
             }
 
             let end_pts = end.and_then(|duration| {
