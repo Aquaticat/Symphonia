@@ -143,6 +143,11 @@ fn cues_element(
 
 /// Builds an invented Matroska file from `layout`.
 fn build(layout: Layout) -> InventedFile {
+    build_with_extra(layout, &[])
+}
+
+/// Builds an invented Matroska file with extra segment elements from `extra`.
+fn build_with_extra(layout: Layout, extra: &[u8]) -> InventedFile {
     let frame_bytes: Vec<u8> =
         vec![0_u8; (layout.rate as usize / 100) * usize::from(layout.channels) * 2];
     let blocks_per_cluster = 100 / layout.laces;
@@ -188,10 +193,11 @@ fn build(layout: Layout) -> InventedFile {
     }
     // Every number in the cues has a fixed width, so a first pass gives their length.
     let cues_length = cues_element(layout.cues, &clusters, &cluster_first_blocks, 0).len();
-    let first_cluster = info.len() + tracks.len() + cues_length;
+    let first_cluster = info.len() + tracks.len() + extra.len() + cues_length;
     let cues = cues_element(layout.cues, &clusters, &cluster_first_blocks, first_cluster);
     let mut segment_body = info;
     segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(extra);
     segment_body.extend_from_slice(&cues);
     for cluster in clusters {
         segment_body.extend_from_slice(&cluster);
@@ -622,5 +628,13 @@ fn opens_and_sounds(bytes: &[u8]) {
 fn mkv_track_without_uid_opens_and_sounds() {
     let mut file = build(sound_layout(Cues::None)).bytes;
     void_all(&mut file, &[0x73, 0xc5]);
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_seek_without_id_opens_and_sounds() {
+    let seek_body = ebml_uint(&[0x53, 0xac], 0);
+    let seek_head = ebml(&[0x11, 0x4d, 0x9b, 0x74], &ebml(&[0x4d, 0xbb], &seek_body));
+    let file = build_with_extra(sound_layout(Cues::None), &seek_head).bytes;
     opens_and_sounds(&file);
 }
