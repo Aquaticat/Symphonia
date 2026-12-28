@@ -368,7 +368,8 @@ impl PacketParser {
                 // frame header in its entirety.
                 if is_likely_frame_header(frame) {
                     // Parse the frame header from the frame buffer.
-                    if let Ok(mut header) = read_frame_header(&mut BufReader::new(&frame[2..]), sync)
+                    if let Ok(mut header) =
+                        read_frame_header(&mut BufReader::new(&frame[2..]), sync)
                     {
                         normalize_frame_header(&self.info, &mut header);
 

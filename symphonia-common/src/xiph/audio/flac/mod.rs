@@ -236,9 +236,7 @@ mod tests {
         let sample_rate = 768_000u64;
         let channels = 2u64;
         let bits_per_sample = 16u64;
-        let packed = (sample_rate << 44)
-            | ((channels - 1) << 41)
-            | ((bits_per_sample - 1) << 36);
+        let packed = (sample_rate << 44) | ((channels - 1) << 41) | ((bits_per_sample - 1) << 36);
 
         let mut block = Vec::new();
         block.extend_from_slice(&4096u16.to_be_bytes());

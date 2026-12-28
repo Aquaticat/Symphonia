@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use symphonia_bundle_flac::{FlacDecoder, FlacReader};
-use symphonia_core::checksum::{Crc16Ansi, Crc8Ccitt};
+use symphonia_core::checksum::{Crc8Ccitt, Crc16Ansi};
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::{
     AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_FLAC,
@@ -115,10 +115,8 @@ fn frame_header(
 ) -> Vec<u8> {
     let sync = if variable_block_size { 0xfff9u16 } else { 0xfff8u16 };
     // Uncommon block size (16-bit) and 44.1 kHz from the sample rate table.
-    let desc = (0x7u16 << 12)
-        | (0x9u16 << 8)
-        | (u16::from(channels_enc) << 4)
-        | (u16::from(bps_enc) << 1);
+    let desc =
+        (0x7u16 << 12) | (0x9u16 << 8) | (u16::from(channels_enc) << 4) | (u16::from(bps_enc) << 1);
 
     let mut header = Vec::new();
     header.extend_from_slice(&sync.to_be_bytes());
@@ -287,25 +285,19 @@ fn decode_32_bit_left_right_and_mid_side_channel_assignments() {
     let mid: Vec<i64> = left.iter().zip(right.iter()).map(|(l, r)| (l + r) >> 1).collect();
     let side_mid: Vec<i64> = side_left.clone();
 
-    let expected: Vec<i32> = left
-        .iter()
-        .zip(right.iter())
-        .flat_map(|(&l, &r)| [l as i32, r as i32])
-        .collect();
+    let expected: Vec<i32> =
+        left.iter().zip(right.iter()).flat_map(|(&l, &r)| [l as i32, r as i32]).collect();
 
     // Left-side: left, side.
-    let decoded =
-        decode_two_channel_frame(0x8, 32, 33, &left, &side_left);
+    let decoded = decode_two_channel_frame(0x8, 32, 33, &left, &side_left);
     assert_eq!(decoded, expected);
 
     // Right-side: side, right.
-    let decoded =
-        decode_two_channel_frame(0x9, 33, 32, &side_right, &right);
+    let decoded = decode_two_channel_frame(0x9, 33, 32, &side_right, &right);
     assert_eq!(decoded, expected);
 
     // Mid-side: mid, side.
-    let decoded =
-        decode_two_channel_frame(0xa, 32, 33, &mid, &side_mid);
+    let decoded = decode_two_channel_frame(0xa, 32, 33, &mid, &side_mid);
     assert_eq!(decoded, expected);
 }
 
@@ -315,15 +307,7 @@ fn decode_large_side_predictor_does_not_overflow() {
 
     let mut bw = BitWriter::new();
     write_constant_subframe(&mut bw, 32, 0);
-    write_lpc_subframe(
-        &mut bw,
-        33,
-        32,
-        1,
-        15,
-        &[16_383],
-        &[(1i64 << 32) - 1],
-    );
+    write_lpc_subframe(&mut bw, 33, 32, 1, 15, &[16_383], &[(1i64 << 32) - 1]);
 
     let frame = finish_frame(header, bw);
     let mut decoder = flac_decoder(32, 2);
@@ -382,10 +366,7 @@ fn decode_old_variable_block_size_headers() {
 
     assert_eq!(timestamps, vec![0, 16]);
 
-    let expected: Vec<i32> = (100..116)
-        .chain(200..216)
-        .map(|sample: i32| sample << 16)
-        .collect();
+    let expected: Vec<i32> = (100..116).chain(200..216).map(|sample: i32| sample << 16).collect();
     assert_eq!(samples, expected);
 
     let to = SeekTo::Timestamp { ts: Timestamp::new(16), track_id: 0 };

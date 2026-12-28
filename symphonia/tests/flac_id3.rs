@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use symphonia::core::checksum::{Crc16Ansi, Crc8Ccitt};
+use symphonia::core::checksum::{Crc8Ccitt, Crc16Ansi};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::probe::Hint;
@@ -95,9 +95,8 @@ fn flac_stream() -> Vec<u8> {
     out.extend_from_slice(&[0u8; 16]);
 
     for frame_number in 0..4u64 {
-        let samples: Vec<i16> = (0..16)
-            .map(|i| ((frame_number * 16 + i) as i16 - 32) * 100)
-            .collect();
+        let samples: Vec<i16> =
+            (0..16).map(|i| ((frame_number * 16 + i) as i16 - 32) * 100).collect();
         out.extend_from_slice(&build_frame(frame_number, &samples));
     }
 
@@ -146,20 +145,13 @@ fn id3v1_tag() -> Vec<u8> {
 }
 
 fn expected_samples() -> Vec<i32> {
-    (0..64)
-        .map(|i| i32::from((i as i16 - 32) * 100) << 16)
-        .collect()
+    (0..64).map(|i| i32::from((i as i16 - 32) * 100) << 16).collect()
 }
 
 fn check_file(name: &str, file: Vec<u8>) {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
     let mut reader = symphonia::default::get_probe()
-        .probe(
-            &Hint::default(),
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
+        .probe(&Hint::default(), mss, FormatOptions::default(), MetadataOptions::default())
         .expect(name);
 
     assert_eq!(reader.format_info().short_name, "flac", "{name}");
@@ -205,11 +197,7 @@ fn check_file(name: &str, file: Vec<u8>) {
         let mut chunk = vec![0i32; audio.samples_interleaved()];
         audio.copy_to_slice_interleaved(&mut chunk);
         let start = actual as usize;
-        assert_eq!(
-            chunk,
-            &expected[start..start + chunk.len()],
-            "{name}: seek to {requested}"
-        );
+        assert_eq!(chunk, &expected[start..start + chunk.len()], "{name}: seek to {requested}");
     }
 }
 
