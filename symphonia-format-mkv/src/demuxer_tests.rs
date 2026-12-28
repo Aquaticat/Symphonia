@@ -143,6 +143,11 @@ fn cues_element(
 
 /// Builds an invented Matroska file from `layout`.
 fn build(layout: Layout) -> InventedFile {
+    build_with_extra(layout, &[])
+}
+
+/// Builds an invented Matroska file with extra segment elements from `extra`.
+fn build_with_extra(layout: Layout, extra: &[u8]) -> InventedFile {
     let frame_bytes: Vec<u8> =
         vec![0_u8; (layout.rate as usize / 100) * usize::from(layout.channels) * 2];
     let blocks_per_cluster = 100 / layout.laces;
@@ -188,10 +193,11 @@ fn build(layout: Layout) -> InventedFile {
     }
     // Every number in the cues has a fixed width, so a first pass gives their length.
     let cues_length = cues_element(layout.cues, &clusters, &cluster_first_blocks, 0).len();
-    let first_cluster = info.len() + tracks.len() + cues_length;
+    let first_cluster = info.len() + tracks.len() + extra.len() + cues_length;
     let cues = cues_element(layout.cues, &clusters, &cluster_first_blocks, first_cluster);
     let mut segment_body = info;
     segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(extra);
     segment_body.extend_from_slice(&cues);
     for cluster in clusters {
         segment_body.extend_from_slice(&cluster);
@@ -490,4 +496,306 @@ fn a_refused_seek_keeps_queued_frames() {
     );
     let after = reader.next_packet().expect("a packet").expect("a packet");
     assert_eq!(after.pts.get(), expected.pts.get(), "a queued frame was dropped by a refused seek");
+}
+
+fn vint_len(first: u8) -> usize {
+    let mut mask = 0x80u8;
+    let mut len = 1;
+    while first & mask == 0 && len < 8 {
+        mask >>= 1;
+        len += 1;
+    }
+    len
+}
+
+fn vint_value(bytes: &[u8]) -> u64 {
+    let len = vint_len(bytes[0]);
+    let mut value = u64::from(bytes[0]) & u64::from(((1u16 << (8 - len)) - 1) as u8);
+    for byte in &bytes[1..len] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    value
+}
+
+fn is_master(id: &[u8]) -> bool {
+    matches!(
+        id,
+        [0x1a, 0x45, 0xdf, 0xa3]
+            | [0x18, 0x53, 0x80, 0x67]
+            | [0x15, 0x49, 0xa9, 0x66]
+            | [0x16, 0x54, 0xae, 0x6b]
+            | [0xae]
+            | [0xe1]
+            | [0xe0]
+            | [0x11, 0x4d, 0x9b, 0x74]
+            | [0x4d, 0xbb]
+            | [0x1c, 0x53, 0xbb, 0x6b]
+            | [0xbb]
+            | [0xb7]
+            | [0x12, 0x54, 0xc3, 0x67]
+            | [0x73, 0x73]
+            | [0x67, 0xc8]
+            | [0x63, 0xc0]
+            | [0x19, 0x41, 0xa4, 0x69]
+            | [0x61, 0xa7]
+            | [0x10, 0x43, 0xa7, 0x70]
+            | [0x45, 0xb9]
+            | [0xb6]
+            | [0x80]
+            | [0x45, 0x20]
+            | [0xa0]
+    )
+}
+
+fn void_in_range(data: &mut [u8], start: usize, end: usize, target: &[u8], all: bool) -> bool {
+    let mut pos = start;
+    let mut found = false;
+    while pos < end {
+        let id_len = vint_len(data[pos]);
+        if pos + id_len > end {
+            break;
+        }
+        let id = data[pos..pos + id_len].to_vec();
+        if pos + id_len >= end {
+            break;
+        }
+        let size_len = vint_len(data[pos + id_len]);
+        if pos + id_len + size_len > end {
+            break;
+        }
+        let size = vint_value(&data[pos + id_len..pos + id_len + size_len]) as usize;
+        let data_start = pos + id_len + size_len;
+        let next = data_start + size;
+        if next > end {
+            break;
+        }
+        if id == target {
+            let total = next - pos;
+            assert!(total >= 9, "element too small to void");
+            data[pos] = 0xec;
+            data[pos + 1] = 0x01;
+            let payload = (total - 9) as u64;
+            for index in 0..7 {
+                data[pos + 2 + index] = ((payload >> ((6 - index) * 8)) & 0xff) as u8;
+            }
+            for byte in &mut data[pos + 9..next] {
+                *byte = 0;
+            }
+            found = true;
+            if !all {
+                return true;
+            }
+        }
+        else if is_master(&id) {
+            if void_in_range(data, data_start, next, target, all) {
+                found = true;
+                if !all {
+                    return true;
+                }
+            }
+        }
+        pos = next;
+    }
+    found
+}
+
+fn void_all(bytes: &mut [u8], id: &[u8]) {
+    assert!(void_in_range(bytes, 0, bytes.len(), id, true), "element to void not found");
+}
+
+fn sound_layout(cues: Cues) -> Layout {
+    Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1, timestamp_scale: 1_000_000 }
+}
+
+fn opens_and_sounds(bytes: &[u8]) {
+    let mut reader = open_bytes(bytes);
+    let mut packets = 0;
+    while let Some(packet) = reader.next_packet().expect("a packet or the end") {
+        if packet.track_id == 1 {
+            packets += 1;
+        }
+    }
+    assert!(packets > 0, "no sound packet came");
+}
+
+#[test]
+fn mkv_track_without_uid_opens_and_sounds() {
+    let mut file = build(sound_layout(Cues::None)).bytes;
+    void_all(&mut file, &[0x73, 0xc5]);
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_seek_without_id_opens_and_sounds() {
+    let seek_body = ebml_uint(&[0x53, 0xac], 0);
+    let seek_head = ebml(&[0x11, 0x4d, 0x9b, 0x74], &ebml(&[0x4d, 0xbb], &seek_body));
+    let file = build_with_extra(sound_layout(Cues::None), &seek_head).bytes;
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_seek_without_position_opens_and_sounds() {
+    let seek_body = ebml(&[0x53, 0xab], &[0x15, 0x49, 0xa9, 0x66]);
+    let seek_head = ebml(&[0x11, 0x4d, 0x9b, 0x74], &ebml(&[0x4d, 0xbb], &seek_body));
+    let file = build_with_extra(sound_layout(Cues::None), &seek_head).bytes;
+    opens_and_sounds(&file);
+}
+
+fn cue_seek_lands(bytes: &[u8]) {
+    opens_and_sounds(bytes);
+    seek_and_check(bytes, 1500);
+}
+
+#[test]
+fn mkv_cue_without_time_opens_and_seeks() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xb3]);
+    cue_seek_lands(&file);
+}
+
+#[test]
+fn mkv_cue_without_positions_opens_and_seeks() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xb7]);
+    cue_seek_lands(&file);
+}
+
+#[test]
+fn mkv_cue_position_without_track_opens_and_seeks() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xf7]);
+    cue_seek_lands(&file);
+}
+
+#[test]
+fn mkv_cue_position_without_position_opens_and_seeks() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xf1]);
+    cue_seek_lands(&file);
+}
+
+fn tags_extra(tag_body: &[u8]) -> Vec<u8> {
+    ebml(&[0x12, 0x54, 0xc3, 0x67], &ebml(&[0x73, 0x73], &ebml(&[0x67, 0xc8], tag_body)))
+}
+
+#[test]
+fn mkv_tag_without_name_opens_and_sounds() {
+    let extra = tags_extra(&ebml_string(&[0x44, 0x87], "Invented value"));
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
+
+fn attachment_extra(file_body: &[u8]) -> Vec<u8> {
+    ebml(&[0x19, 0x41, 0xa4, 0x69], &ebml(&[0x61, 0xa7], file_body))
+}
+
+#[test]
+fn mkv_attachment_without_uid_opens_and_sounds() {
+    let mut body = ebml_string(&[0x46, 0x6e], "invented.txt");
+    body.extend(ebml_string(&[0x46, 0x60], "text/plain"));
+    body.extend(ebml(&[0x46, 0x5c], b"invented attachment"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert_eq!(reader.attachments().len(), 1);
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_attachment_without_name_opens_and_sounds() {
+    let mut body = ebml_uint(&[0x46, 0xae], 3);
+    body.extend(ebml_string(&[0x46, 0x60], "text/plain"));
+    body.extend(ebml(&[0x46, 0x5c], b"invented attachment"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert!(reader.attachments().is_empty());
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_attachment_without_media_type_opens_and_sounds() {
+    let mut body = ebml_uint(&[0x46, 0xae], 3);
+    body.extend(ebml_string(&[0x46, 0x6e], "invented.txt"));
+    body.extend(ebml(&[0x46, 0x5c], b"invented attachment"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert!(reader.attachments().is_empty());
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_attachment_without_data_opens_and_sounds() {
+    let mut body = ebml_uint(&[0x46, 0xae], 3);
+    body.extend(ebml_string(&[0x46, 0x6e], "invented.txt"));
+    body.extend(ebml_string(&[0x46, 0x60], "text/plain"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert!(reader.attachments().is_empty());
+    opens_and_sounds(&file);
+}
+
+fn chapters_extra(body: &[u8]) -> Vec<u8> {
+    ebml(&[0x10, 0x43, 0xa7, 0x70], body)
+}
+
+fn chapter_display(text: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(text) = text {
+        body.extend(ebml_string(&[0x85], text));
+    }
+    ebml(&[0x80], &body)
+}
+
+fn chapter_atom(uid: Option<u64>, start: Option<u64>, display: Vec<u8>) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(uid) = uid {
+        body.extend(ebml_uint(&[0x73, 0xc4], uid));
+    }
+    if let Some(start) = start {
+        body.extend(ebml_uint(&[0x91], start));
+    }
+    body.extend(display);
+    ebml(&[0xb6], &body)
+}
+
+#[test]
+fn mkv_chapter_without_uid_opens_and_sounds() {
+    let atom = chapter_atom(None, Some(0), chapter_display(Some("Invented chapter")));
+    let body = ebml(&[0x45, 0xb9], &atom);
+    let extra = chapters_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_chapter_without_start_opens_and_sounds() {
+    let atom = chapter_atom(Some(7), None, chapter_display(Some("Invented chapter")));
+    let body = ebml(&[0x45, 0xb9], &atom);
+    let extra = chapters_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_chapter_without_display_name_opens_and_sounds() {
+    let atom = chapter_atom(Some(7), Some(0), chapter_display(None));
+    let body = ebml(&[0x45, 0xb9], &atom);
+    let extra = chapters_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
+
+#[test]
+fn mkv_edition_display_without_name_opens_and_sounds() {
+    let display = ebml(&[0x45, 0x20], &[]);
+    let atom = chapter_atom(Some(7), Some(0), chapter_display(Some("Invented chapter")));
+    let mut edition_body = display;
+    edition_body.extend(atom);
+    let body = ebml(&[0x45, 0xb9], &edition_body);
+    let extra = chapters_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
 }
