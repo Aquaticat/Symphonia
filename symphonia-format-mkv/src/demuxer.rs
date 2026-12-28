@@ -495,7 +495,7 @@ impl<'s> MkvReader<'s> {
         else {
             return false;
         };
-        return segment_ts.get() > duration.get();
+        segment_ts.get() > duration.get()
     }
 
     fn land_on_frame(&mut self, old_frames: &mut VecDeque<Frame>, is_old: bool, index: usize) {
