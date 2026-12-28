@@ -26,6 +26,8 @@ enum Cues {
     WithoutRelative,
     /// Cues with a relative block position too, as ffmpeg writes them.
     WithRelative,
+    /// Cues with the relative position of the block in the middle of each cluster.
+    WithRelativeInTheMiddle,
 }
 
 /// How an invented file is laid out.
@@ -159,10 +161,11 @@ fn cues_element(
     for (index, (cluster, first_block)) in clusters.iter().zip(first_blocks).enumerate() {
         let mut positions = ebml_uint(&[0xF7], 1);
         positions.extend(ebml_uint_fixed(&[0xF1], cluster_offset as u64, 4));
-        if matches!(cues, Cues::WithRelative) {
+        if matches!(cues, Cues::WithRelative | Cues::WithRelativeInTheMiddle) {
             positions.extend(ebml_uint_fixed(&[0xF0], *first_block as u64, 4));
         }
-        let mut point = ebml_uint_fixed(&[0xB3], (index * 1000) as u64, 4);
+        let in_cluster = if matches!(cues, Cues::WithRelativeInTheMiddle) { 500 } else { 0 };
+        let mut point = ebml_uint_fixed(&[0xB3], (index * 1000 + in_cluster) as u64, 4);
         point.extend(ebml(&[0xB7], &positions));
         cues_body.extend(ebml(&[0xBB], &point));
         cluster_offset += cluster.len();
@@ -263,6 +266,9 @@ fn build_full_scaled(
         let mut cluster_body = timestamp;
         for block_index in 0..blocks_per_cluster {
             let relative = (block_index * 10 * layout.laces) as i16;
+            if matches!(layout.cues, Cues::WithRelativeInTheMiddle) && relative == 500 {
+                cluster_first_blocks[cluster_index] = cluster_body.len();
+            }
             let block = if groups {
                 block_group_bytes_for(1, relative, layout.laces, &frame_bytes)
             }
@@ -401,6 +407,28 @@ fn cues_with_relative_positions_land_at_or_before_each_place() {
     let file = build(layout).bytes;
     for place in [500, 2000, 1990, 5500] {
         seek_and_check(&file, place);
+    }
+}
+
+#[test]
+fn frames_after_a_cue_inside_a_cluster_have_their_own_times() {
+    let layout = sound_layout(Cues::WithRelativeInTheMiddle);
+    let end = (layout.clusters * 1000) as i64;
+    let file = build(layout).bytes;
+    for place in [2_500, 2_700, 2_990, 3_200, 3_500] {
+        let mut reader = open_bytes(&file);
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(place), track_id: 1 })
+            .expect("the seek lands")
+            .actual_ts
+            .get();
+        assert!(landed <= place && place - landed <= 10, "asked for {place}, landed at {landed}");
+        let mut times = Vec::new();
+        while let Some(packet) = reader.next_packet().expect("packet") {
+            times.push(packet.pts.get());
+        }
+        let expected: Vec<i64> = (landed..end).step_by(10).collect();
+        assert_eq!(times, expected, "the frames after a seek to {place}");
     }
 }
 

@@ -811,6 +811,25 @@ impl<'s> MkvReader<'s> {
                 // If a cluster relative position is available, seek to the exact simple block or
                 // block group element.
                 if let Some(cluster_rel_pos) = cluster_rel_pos {
+                    // The timestamps of blocks are relative to the timestamp of their cluster, and
+                    // that is not the timestamp of the cue point if the cue point is for a block
+                    // further on. The timestamp of a cluster precedes its blocks.
+                    while let Some(header) = self.iter.next_header()? {
+                        match header.element_type() {
+                            MkvElement::Timestamp => {
+                                let timestamp = self.iter.read_u64()?.map(SegmentTicks::from);
+                                if let (Some(cluster), Some(_)) =
+                                    (self.current_cluster.as_mut(), timestamp)
+                                {
+                                    cluster.timestamp = timestamp;
+                                }
+                                break;
+                            }
+                            MkvElement::SimpleBlock | MkvElement::BlockGroup => break,
+                            _ => (),
+                        }
+                    }
+
                     self.iter.seek_to_child(cluster_rel_pos)?;
                 }
             }
