@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use symphonia_core::codecs::CodecParameters;
+use symphonia_core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_MP3};
 use symphonia_core::support_format;
 
 use symphonia_core::errors::{
@@ -59,6 +60,12 @@ pub struct TrackState {
     next_sample_pos: u64,
     /// Trimming information, if the track is trimmed.
     trim: Option<TrackTrim>,
+    /// Whether the codec has a fixed block length.
+    is_fixed_block: bool,
+    /// The last sample number, if known from the sample table.
+    last_sample: Option<u32>,
+    /// The total media duration before trimming, if known.
+    media_total: Option<u64>,
 }
 
 impl TrackState {
@@ -87,6 +94,13 @@ impl TrackState {
             }
         }
 
+        let is_fixed_block = match &track.codec_params {
+            Some(CodecParameters::Audio(audio)) => {
+                audio.codec == CODEC_ID_AAC || audio.codec == CODEC_ID_MP3
+            }
+            _ => false,
+        };
+
         let state = Self {
             track_num,
             track_id: trak.tkhd.id,
@@ -94,6 +108,9 @@ impl TrackState {
             next_sample: 0,
             next_sample_pos: 0,
             trim: None,
+            is_fixed_block,
+            last_sample: None,
+            media_total: None,
         };
 
         (state, track)
@@ -592,6 +609,12 @@ impl<'s> IsoMp4Reader<'s> {
 
             let (mut track_state, mut track) = TrackState::make(t, trak, &timespan);
 
+            track_state.media_total = media_total;
+
+            if !is_fragmented {
+                track_state.last_sample = trak.mdia.minf.stbl.stsz.sample_count.checked_sub(1);
+            }
+
             if trak.mdia.hdlr.handler_type == HandlerType::Sound {
                 if let Some(trim) = determine_trim(
                     trak,
@@ -687,6 +710,53 @@ impl<'s> IsoMp4Reader<'s> {
         }
 
         Ok(earliest)
+    }
+
+    fn fixed_block_shortfall(
+        &self,
+        track_num: usize,
+        sample_num: u32,
+        timing_ts: u64,
+        timing_dur: u32,
+    ) -> Duration {
+        let state = &self.track_states[track_num];
+
+        if !state.is_fixed_block {
+            return Duration::ZERO;
+        }
+
+        let Some(total) = state.media_total
+        else {
+            return Duration::ZERO;
+        };
+
+        let is_last = match state.last_sample {
+            Some(last) => sample_num == last,
+            None => timing_ts.checked_add(u64::from(timing_dur)) == Some(total),
+        };
+
+        if !is_last || sample_num == 0 {
+            return Duration::ZERO;
+        }
+
+        let prev_sample = sample_num - 1;
+        let mut prev_dur = None;
+
+        for seg in &self.segs {
+            if seg.track_sample_range(track_num).contains(&prev_sample) {
+                if let Ok(Some(prev_timing)) = seg.sample_timing(track_num, prev_sample) {
+                    prev_dur = Some(prev_timing.dur);
+                }
+                break;
+            }
+        }
+
+        match prev_dur {
+            Some(prev_dur) if prev_dur > timing_dur => {
+                Duration::new(u64::from(prev_dur - timing_dur))
+            }
+            _ => Duration::ZERO,
+        }
     }
 
     fn consume_next_sample(&mut self, info: &NextSampleInfo) -> Result<Option<SampleDataInfo>> {
@@ -958,6 +1028,16 @@ impl FormatReader for IsoMp4Reader<'_> {
             }
         };
 
+        let track_num = next_sample_info.track_num;
+        let sample_num = self.track_states[track_num].next_sample;
+
+        let shortfall = self.fixed_block_shortfall(
+            track_num,
+            sample_num,
+            u64::try_from(next_sample_info.ts.get()).unwrap_or(0),
+            u32::try_from(next_sample_info.dur.get()).unwrap_or(u32::MAX),
+        );
+
         // Get the position and length information of the next sample.
         let sample_info = match self.consume_next_sample(&next_sample_info)? {
             Some(s) => s,
@@ -967,10 +1047,21 @@ impl FormatReader for IsoMp4Reader<'_> {
         let data =
             self.iter.read_raw_boxed_slice_exact(sample_info.pos, sample_info.len as usize)?;
 
-        if let Some(trim) = self.track_states[next_sample_info.track_num].trim {
-            let pts = next_sample_info.ts.saturating_sub(trim.delay);
+        let trim = self.track_states[track_num].trim;
+        let has_shortfall = shortfall > Duration::ZERO;
 
-            let end_pts = trim.duration.and_then(|duration| {
+        if trim.is_some() || has_shortfall {
+            let delay = trim.map_or(Duration::ZERO, |trim| trim.delay);
+            let pts = next_sample_info.ts.saturating_sub(delay);
+            let block_dur = next_sample_info.dur.saturating_add(shortfall);
+
+            let mut end = trim.and_then(|trim| trim.duration);
+
+            if has_shortfall && end.is_none() {
+                end = self.track_states[track_num].media_total.map(Duration::new);
+            }
+
+            let end_pts = end.and_then(|duration| {
                 let end = i64::try_from(duration.get()).ok()?;
                 let end = Timestamp::new(end);
 
@@ -982,7 +1073,7 @@ impl FormatReader for IsoMp4Reader<'_> {
             let packet = PacketBuilder::new()
                 .track_id(next_sample_info.track_id)
                 .pts(pts)
-                .trimmed_dur(next_sample_info.dur, end_pts)
+                .trimmed_dur(block_dur, end_pts)
                 .data(data)
                 .build();
 
@@ -1279,7 +1370,7 @@ mod tests {
         file
     }
 
-    fn fragmented_moof(seq: u32, data_offset: u32) -> Vec<u8> {
+    fn fragmented_moof_durations(seq: u32, data_offset: u32, durations: Option<&[u32]>) -> Vec<u8> {
         let mut mfhd = Vec::new();
         push_u32(&mut mfhd, seq);
         let mfhd = full_atom(b"mfhd", &mfhd);
@@ -1291,15 +1382,23 @@ mod tests {
         let mut trun = Vec::new();
         push_u32(&mut trun, 2);
         push_u32(&mut trun, data_offset);
-        let trun = full_atom_flags(b"trun", 0x1, &trun);
+
+        let flags = if durations.is_some() { 0x101 } else { 0x1 };
+        if let Some(durations) = durations {
+            for &duration in durations {
+                push_u32(&mut trun, duration);
+            }
+        }
+
+        let trun = full_atom_flags(b"trun", flags, &trun);
 
         let traf = atom(b"traf", &[tfhd, trun].concat());
         atom(b"moof", &[mfhd, traf].concat())
     }
 
-    fn fragmented_fragment(seq: u32, data: &[u8]) -> Vec<u8> {
-        let moof_len = fragmented_moof(seq, 0).len();
-        let mut out = fragmented_moof(seq, (moof_len + 8) as u32);
+    fn fragmented_fragment_durations(seq: u32, data: &[u8], durations: Option<&[u32]>) -> Vec<u8> {
+        let moof_len = fragmented_moof_durations(seq, 0, durations).len();
+        let mut out = fragmented_moof_durations(seq, (moof_len + 8) as u32, durations);
         out.extend_from_slice(&atom(b"mdat", data));
         out
     }
@@ -1309,6 +1408,14 @@ mod tests {
     }
 
     fn fragmented_audio_m4a(edit: Option<&[(u64, i64)]>) -> Vec<u8> {
+        fragmented_audio_m4a_custom(edit, 2000, None)
+    }
+
+    fn fragmented_audio_m4a_custom(
+        edit: Option<&[(u64, i64)]>,
+        duration: u32,
+        durations: Option<(&[u32], &[u32])>,
+    ) -> Vec<u8> {
         let mut ftyp = Vec::new();
         ftyp.extend_from_slice(b"M4A ");
         ftyp.extend_from_slice(&[0; 4]);
@@ -1318,7 +1425,7 @@ mod tests {
         push_u32(&mut mvhd, 0);
         push_u32(&mut mvhd, 0);
         push_u32(&mut mvhd, 1000);
-        push_u32(&mut mvhd, 2000);
+        push_u32(&mut mvhd, duration);
         push_u32(&mut mvhd, 0x0001_0000);
         push_u16(&mut mvhd, 0x0100);
         mvhd.extend_from_slice(&[0; 10]);
@@ -1328,18 +1435,18 @@ mod tests {
         push_u32(&mut tkhd, 0);
         push_u32(&mut tkhd, 1);
         push_u32(&mut tkhd, 0);
-        push_u32(&mut tkhd, 2000);
+        push_u32(&mut tkhd, duration);
         tkhd.extend_from_slice(&[0; 8]);
         push_u16(&mut tkhd, 0);
         push_u16(&mut tkhd, 0);
-        push_u16(&mut tkhd, 0x0100);
+        push_u16(&mut tkhd, 0x100);
         tkhd.extend_from_slice(&[0; 4]);
 
         let mut mdhd = Vec::new();
         push_u32(&mut mdhd, 0);
         push_u32(&mut mdhd, 0);
         push_u32(&mut mdhd, 44100);
-        push_u32(&mut mdhd, 2000);
+        push_u32(&mut mdhd, duration);
         push_u16(&mut mdhd, 0x55c4);
         push_u16(&mut mdhd, 0);
 
@@ -1411,10 +1518,13 @@ mod tests {
 
         let moov = atom(b"moov", &[full_atom(b"mvhd", &mvhd), trak, mvex].concat());
 
+        let first_durations = durations.map(|d| d.0);
+        let second_durations = durations.map(|d| d.1);
+
         let mut file = atom(b"ftyp", &ftyp);
         file.extend_from_slice(&moov);
-        file.extend_from_slice(&fragmented_fragment(1, b"abcdefgh"));
-        file.extend_from_slice(&fragmented_fragment(2, b"ijklmnop"));
+        file.extend_from_slice(&fragmented_fragment_durations(1, b"abcdefgh", first_durations));
+        file.extend_from_slice(&fragmented_fragment_durations(2, b"ijklmnop", second_durations));
         file
     }
 
@@ -1822,6 +1932,22 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_mp4_short_last_sample_trims_to_known_end() {
+        let file = fragmented_audio_m4a_custom(None, 1550, Some((&[500, 500], &[500, 50])));
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(1550)));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets.len(), 4);
+        assert_eq!(packets[2].dur, Duration::new(500));
+        assert_eq!(packets[3].pts, Timestamp::new(1500));
+        assert_eq!(packets[3].block_dur(), Duration::new(500));
+        assert_eq!(packets[3].trim_end, Duration::new(450));
+        assert_eq!(packets[3].dur, Duration::new(50));
+    }
+
+    #[test]
     fn mp4_seek_to_zero_lands_before_first_kept_sample() {
         let file = audio_m4a_file(&[(8, 1000)], Some(&[(4000, 1500)]), None, false);
         let mut reader = open_audio(file);
@@ -1963,6 +2089,88 @@ mod tests {
         assert_eq!(packets[7].pts, Timestamp::new(5500));
         assert_eq!(packets[7].trim_end, Duration::ZERO);
         assert_eq!(packets[7].dur, Duration::new(1000));
+    }
+
+    #[test]
+    fn mp4_short_last_stts_sample_without_edit_list() {
+        let file = audio_m4a_file(&[(3, 1000), (1, 50)], None, None, false);
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].num_frames, Some(3050));
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(3050)));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets.len(), 4);
+        assert_eq!(packets[0].dur, Duration::new(1000));
+        assert_eq!(packets[0].trim_end, Duration::ZERO);
+        assert_eq!(packets[3].pts, Timestamp::new(3000));
+        assert_eq!(packets[3].block_dur(), Duration::new(1000));
+        assert_eq!(packets[3].trim_end, Duration::new(950));
+        assert_eq!(packets[3].dur, Duration::new(50));
+    }
+
+    #[test]
+    fn mp4_short_last_stts_sample_with_edit_list() {
+        let file = audio_m4a_file(&[(3, 1000), (1, 50)], Some(&[(2025, 1000)]), None, false);
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].delay, Some(1000));
+        assert_eq!(reader.tracks()[0].padding, Some(25));
+        assert_eq!(reader.tracks()[0].num_frames, Some(2025));
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(2025)));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets[3].pts, Timestamp::new(2000));
+        assert_eq!(packets[3].trim_start, Duration::ZERO);
+        assert_eq!(packets[3].block_dur(), Duration::new(1000));
+        assert_eq!(packets[3].trim_end, Duration::new(975));
+        assert_eq!(packets[3].dur, Duration::new(25));
+    }
+
+    #[test]
+    fn mp4_short_last_sample_of_alac_is_not_expanded() {
+        let file = audio_m4a_file(&[(3, 1000), (1, 50)], None, None, true);
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].num_frames, Some(3050));
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(3050)));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets[3].pts, Timestamp::new(3000));
+        assert_eq!(packets[3].block_dur(), Duration::new(50));
+        assert_eq!(packets[3].trim_end, Duration::ZERO);
+        assert_eq!(packets[3].dur, Duration::new(50));
+    }
+
+    #[test]
+    fn mp4_seek_to_short_last_sample_keeps_trim() {
+        let file = audio_m4a_file(&[(3, 1000), (1, 50)], None, None, false);
+        let mut reader = open_audio(file);
+
+        let seeked = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(3000), track_id: 1 })
+            .unwrap();
+        assert_eq!(seeked.actual_ts, Timestamp::new(3000));
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.pts, Timestamp::new(3000));
+        assert_eq!(packet.block_dur(), Duration::new(1000));
+        assert_eq!(packet.trim_end, Duration::new(950));
+        assert_eq!(packet.dur, Duration::new(50));
+
+        let file = audio_m4a_file(&[(3, 1000), (1, 50)], Some(&[(2025, 1000)]), None, false);
+        let mut reader = open_audio(file);
+
+        let seeked = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(2000), track_id: 1 })
+            .unwrap();
+        assert_eq!(seeked.actual_ts, Timestamp::new(2000));
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.pts, Timestamp::new(2000));
+        assert_eq!(packet.block_dur(), Duration::new(1000));
+        assert_eq!(packet.trim_end, Duration::new(975));
+        assert_eq!(packet.dur, Duration::new(25));
     }
 
     #[test]
