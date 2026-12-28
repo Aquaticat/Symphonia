@@ -97,9 +97,9 @@ fn ebml_float(id: &[u8], value: f64) -> Vec<u8> {
     ebml(id, &value.to_be_bytes())
 }
 
-/// Builds one SimpleBlock payload with optional fixed-size lacing.
-fn block_bytes(relative_ms: i16, laces: usize, frame_bytes: &[u8]) -> Vec<u8> {
-    let mut payload: Vec<u8> = vec![0x81];
+/// Builds one SimpleBlock payload for `track_num` with optional fixed-size lacing.
+fn block_bytes_for(track_num: u8, relative_ms: i16, laces: usize, frame_bytes: &[u8]) -> Vec<u8> {
+    let mut payload: Vec<u8> = vec![0x80 | track_num];
     payload.extend_from_slice(&relative_ms.to_be_bytes());
     if laces == 1 {
         payload.push(0x80);
@@ -112,6 +112,11 @@ fn block_bytes(relative_ms: i16, laces: usize, frame_bytes: &[u8]) -> Vec<u8> {
         payload.extend_from_slice(frame_bytes);
     }
     ebml(&[0xA3], &payload)
+}
+
+/// Builds one SimpleBlock payload for track 1 with optional fixed-size lacing.
+fn block_bytes(relative_ms: i16, laces: usize, frame_bytes: &[u8]) -> Vec<u8> {
+    block_bytes_for(1, relative_ms, laces, frame_bytes)
 }
 
 /// Builds the Cues element with one point for each cluster, or nothing when the file has none.
@@ -148,6 +153,16 @@ fn build(layout: Layout) -> InventedFile {
 
 /// Builds an invented Matroska file with extra segment elements from `extra`.
 fn build_with_extra(layout: Layout, extra: &[u8]) -> InventedFile {
+    build_full(layout, extra, None)
+}
+
+/// Builds an invented Matroska file with a second sound track whose frames lie `offset` ticks after the first.
+fn build_two_tracks(layout: Layout, offset: i16) -> InventedFile {
+    build_full(layout, &[], Some(offset))
+}
+
+/// Builds an invented Matroska file with extra elements and an optional second track.
+fn build_full(layout: Layout, extra: &[u8], second_offset: Option<i16>) -> InventedFile {
     let frame_bytes: Vec<u8> =
         vec![0_u8; (layout.rate as usize / 100) * usize::from(layout.channels) * 2];
     let blocks_per_cluster = 100 / layout.laces;
@@ -166,16 +181,23 @@ fn build_with_extra(layout: Layout, extra: &[u8]) -> InventedFile {
     info_body.extend(ebml_string(&[0x57, 0x41], "test"));
     info_body.extend(ebml_float(&[0x44, 0x89], (layout.clusters * 1000) as f64));
     let info = ebml(&[0x15, 0x49, 0xA9, 0x66], &info_body);
-    let mut track_body = ebml_uint(&[0xD7], 1);
-    track_body.extend(ebml_uint(&[0x73, 0xC5], 1));
-    track_body.extend(ebml_uint(&[0x83], 2));
-    track_body.extend(ebml_string(&[0x86], "A_PCM/INT/LIT"));
-    track_body.extend(ebml_uint(&[0x23, 0xE3, 0x83], 10 * layout.timestamp_scale));
-    let mut audio_body = ebml_float(&[0xB5], f64::from(layout.rate));
-    audio_body.extend(ebml_uint(&[0x9F], u64::from(layout.channels)));
-    audio_body.extend(ebml_uint(&[0x62, 0x64], 16));
-    track_body.extend(ebml(&[0xE1], &audio_body));
-    let tracks = ebml(&[0x16, 0x54, 0xAE, 0x6B], &ebml(&[0xAE], &track_body));
+    let track_element = |number: u64| {
+        let mut track_body = ebml_uint(&[0xD7], number);
+        track_body.extend(ebml_uint(&[0x73, 0xC5], number));
+        track_body.extend(ebml_uint(&[0x83], 2));
+        track_body.extend(ebml_string(&[0x86], "A_PCM/INT/LIT"));
+        track_body.extend(ebml_uint(&[0x23, 0xE3, 0x83], 10 * layout.timestamp_scale));
+        let mut audio_body = ebml_float(&[0xB5], f64::from(layout.rate));
+        audio_body.extend(ebml_uint(&[0x9F], u64::from(layout.channels)));
+        audio_body.extend(ebml_uint(&[0x62, 0x64], 16));
+        track_body.extend(ebml(&[0xE1], &audio_body));
+        ebml(&[0xAE], &track_body)
+    };
+    let mut tracks_body = track_element(1);
+    if second_offset.is_some() {
+        tracks_body.extend(track_element(2));
+    }
+    let tracks = ebml(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
     let mut clusters: Vec<Vec<u8>> = Vec::new();
     let mut cluster_first_blocks: Vec<usize> = Vec::new();
     let mut cluster_bytes = 0;
@@ -186,6 +208,14 @@ fn build_with_extra(layout: Layout, extra: &[u8]) -> InventedFile {
         for block_index in 0..blocks_per_cluster {
             let relative = (block_index * 10 * layout.laces) as i16;
             cluster_body.extend(block_bytes(relative, layout.laces, &frame_bytes));
+            if let Some(offset) = second_offset {
+                cluster_body.extend(block_bytes_for(
+                    2,
+                    relative + offset,
+                    layout.laces,
+                    &frame_bytes,
+                ));
+            }
         }
         let cluster = ebml(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
         cluster_bytes = cluster.len();
@@ -498,6 +528,138 @@ fn a_refused_seek_keeps_queued_frames() {
     assert_eq!(after.pts.get(), expected.pts.get(), "a queued frame was dropped by a refused seek");
 }
 
+/// Reads track 1 packets until one starts at or after `place`.
+fn read_until(reader: &mut MkvReader<'_>, place: i64) {
+    loop {
+        let packet = reader.next_packet().expect("a packet or the end").expect("a packet");
+        if packet.track_id == 1 && packet.pts.get() >= place {
+            return;
+        }
+    }
+}
+
+/// Seeks an open reader and checks that it lands at or before `place` and reads on from there.
+fn seek_and_read(reader: &mut MkvReader<'_>, place: i64) {
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(place), track_id: 1 })
+        .expect("the seek lands");
+    assert!(landed.actual_ts.get() <= place, "landed at {} for {place}", landed.actual_ts.get());
+    read_from_place(reader, place);
+}
+
+fn seeking_back_without_usable_cues_lands(file: &[u8]) {
+    let mut reader = open_bytes(file);
+    read_until(&mut reader, 2500);
+    seek_and_read(&mut reader, 500);
+    read_until(&mut reader, 2500);
+    seek_and_read(&mut reader, 2490);
+    seek_and_read(&mut reader, 3500);
+}
+
+#[test]
+fn seeking_back_without_cues_lands_at_or_before_the_place() {
+    let file = build(sound_layout(Cues::None)).bytes;
+    seeking_back_without_usable_cues_lands(&file);
+}
+
+#[test]
+fn seeking_back_with_incomplete_cues_lands_at_or_before_the_place() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xb3]);
+    seeking_back_without_usable_cues_lands(&file);
+}
+
+#[test]
+fn a_place_before_the_first_usable_cue_starts_from_the_first_cluster() {
+    let mut file = build(sound_layout(Cues::WithRelative)).bytes;
+    void_first_n(&mut file, &[0xb3], 2);
+    let mut reader = open_bytes(&file);
+    read_until(&mut reader, 2500);
+    seek_and_read(&mut reader, 500);
+}
+
+#[test]
+fn a_laced_block_seeks_back_and_forward_without_cues() {
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::None,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let file = build(layout).bytes;
+    let mut reader = open_bytes(&file);
+    read_until(&mut reader, 2500);
+    seek_and_read(&mut reader, 1500);
+
+    let mut reader = open_bytes(&file);
+    read_until(&mut reader, 2495);
+    seek_and_read(&mut reader, 2515);
+}
+
+#[test]
+fn a_forward_seek_without_cues_from_the_middle_does_not_reread_clusters() {
+    let layout = Layout {
+        clusters: 64,
+        cues: Cues::None,
+        laces: 1,
+        rate: 48_000,
+        channels: 2,
+        timestamp_scale: 1_000_000,
+    };
+    let invented = build(layout);
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let source =
+        CountedSource { bytes: invented.bytes, position: 0, read_bytes: Arc::clone(&read_bytes) };
+    let mut reader = open(source);
+    read_until(&mut reader, 32_500);
+    seek_and_read(&mut reader, 500);
+    read_until(&mut reader, 32_500);
+    read_bytes.store(0, Ordering::Relaxed);
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(45_000), track_id: 1 })
+        .expect("the forward seek lands");
+    assert!(landed.actual_ts.get() <= 45_000, "landed at {}", landed.actual_ts.get());
+    let read = read_bytes.load(Ordering::Relaxed);
+    assert!(
+        read <= 20 * invented.cluster_bytes as u64,
+        "read {read} bytes for a {}-byte cluster",
+        invented.cluster_bytes
+    );
+}
+
+#[test]
+fn a_second_track_further_on_does_not_cloud_the_decision() {
+    let layout = Layout {
+        clusters: 64,
+        cues: Cues::None,
+        laces: 1,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let invented = build_two_tracks(layout, 500);
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let source =
+        CountedSource { bytes: invented.bytes, position: 0, read_bytes: Arc::clone(&read_bytes) };
+    let mut reader = open(source);
+    read_until(&mut reader, 32_500);
+    seek_and_read(&mut reader, 500);
+    read_until(&mut reader, 32_500);
+    read_bytes.store(0, Ordering::Relaxed);
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(32_800), track_id: 1 })
+        .expect("the forward seek lands");
+    assert!(landed.actual_ts.get() <= 32_800, "landed at {}", landed.actual_ts.get());
+    let read = read_bytes.load(Ordering::Relaxed);
+    assert!(
+        read <= 16 * invented.cluster_bytes as u64,
+        "read {read} bytes for a {}-byte cluster",
+        invented.cluster_bytes
+    );
+}
+
 fn vint_len(first: u8) -> usize {
     let mut mask = 0x80u8;
     let mut len = 1;
@@ -601,6 +763,12 @@ fn void_in_range(data: &mut [u8], start: usize, end: usize, target: &[u8], all: 
 
 fn void_all(bytes: &mut [u8], id: &[u8]) {
     assert!(void_in_range(bytes, 0, bytes.len(), id, true), "element to void not found");
+}
+
+fn void_first_n(bytes: &mut [u8], id: &[u8], count: usize) {
+    for _ in 0..count {
+        assert!(void_in_range(bytes, 0, bytes.len(), id, false), "element to void not found");
+    }
 }
 
 fn sound_layout(cues: Cues) -> Layout {
