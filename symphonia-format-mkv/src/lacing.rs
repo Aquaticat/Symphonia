@@ -12,7 +12,9 @@ use symphonia_core::io::{BufReader, ReadBytes};
 
 use crate::demuxer::TrackState;
 use crate::ebml::{read_signed_vint, read_unsigned_vint};
-use crate::segment::{MatroskaTicks, SegmentTicks, SignedTrackTicks, TrackTicks};
+use crate::segment::{
+    MatroskaTicks, SegmentTicks, SignedMatroskaTicks, SignedTrackTicks, TrackTicks,
+};
 
 enum Lacing {
     None,
@@ -79,6 +81,10 @@ pub(crate) struct Frame {
     pub(crate) pts: SignedTrackTicks,
     /// The frame's duration.
     pub(crate) dur: TrackTicks,
+    /// The duration of decoded frames to trim from the start of the packet.
+    pub(crate) trim_start: TrackTicks,
+    /// The duration of decoded frames to trim from the end of the packet.
+    pub(crate) trim_end: TrackTicks,
     /// Frame data.
     pub(crate) data: Box<[u8]>,
 }
@@ -147,9 +153,32 @@ fn restore_header(track: &TrackState, data: Box<[u8]>) -> Box<[u8]> {
     buf.into_boxed_slice()
 }
 
+fn apply_trim_end(frame: &mut Frame, trim: TrackTicks, explicit_duration: bool) {
+    if explicit_duration {
+        frame.trim_end = TrackTicks::from(frame.trim_end.get().saturating_add(trim.get()));
+    }
+    else {
+        let trim = trim.get().min(frame.dur.get());
+        frame.dur = TrackTicks::from(frame.dur.get().saturating_sub(trim));
+        frame.trim_end = TrackTicks::from(frame.trim_end.get().saturating_add(trim));
+    }
+}
+
+fn apply_trim_start(frame: &mut Frame, trim: TrackTicks, explicit_duration: bool) {
+    if explicit_duration {
+        frame.trim_start = TrackTicks::from(frame.trim_start.get().saturating_add(trim.get()));
+    }
+    else {
+        let trim = trim.get().min(frame.dur.get());
+        frame.dur = TrackTicks::from(frame.dur.get().saturating_sub(trim));
+        frame.trim_start = TrackTicks::from(frame.trim_start.get().saturating_add(trim));
+    }
+}
+
 pub(crate) fn extract_frames(
     block: &[u8],
     block_duration: Option<TrackTicks>,
+    discard_padding: Option<SignedMatroskaTicks>,
     cluster_ts: SegmentTicks,
     tracks: &HashMap<u32, TrackState>,
     frames: &mut VecDeque<Frame>,
@@ -173,12 +202,21 @@ pub(crate) fn extract_frames(
         _ => return Ok(false),
     };
 
+    let first_frame = frames.len();
+
     match lacing {
         Lacing::None => {
             let data = reader.read_boxed_slice_exact(block.len() - reader.pos() as usize)?;
             let data = restore_header(track, data);
             let dur = FrameDurationIter::new(block_duration, track, 1).next();
-            frames.push_back(Frame { track_num, pts, data, dur });
+            frames.push_back(Frame {
+                track_num,
+                pts,
+                dur,
+                trim_start: TrackTicks::default(),
+                trim_end: TrackTicks::default(),
+                data,
+            });
         }
         Lacing::Xiph | Lacing::Ebml => {
             // Read number of stored sizes which is actually `number of frames` - 1
@@ -206,7 +244,14 @@ pub(crate) fn extract_frames(
                 let data = restore_header(track, data);
                 let dur = dur_it.next();
 
-                frames.push_back(Frame { track_num, pts, data, dur });
+                frames.push_back(Frame {
+                    track_num,
+                    pts,
+                    dur,
+                    trim_start: TrackTicks::default(),
+                    trim_end: TrackTicks::default(),
+                    data,
+                });
 
                 // If PTS overflows, end the stream.
                 pts = match pts.checked_add_unsigned(dur) {
@@ -219,7 +264,14 @@ pub(crate) fn extract_frames(
             let size = block.len() - reader.pos() as usize;
             let data = reader.read_boxed_slice_exact(size)?;
             let data = restore_header(track, data);
-            frames.push_back(Frame { track_num, pts, data, dur: dur_it.next() });
+            frames.push_back(Frame {
+                track_num,
+                pts,
+                dur: dur_it.next(),
+                trim_start: TrackTicks::default(),
+                trim_end: TrackTicks::default(),
+                data,
+            });
         }
         Lacing::FixedSize => {
             let num_frames = reader.read_byte()? as usize + 1;
@@ -236,13 +288,41 @@ pub(crate) fn extract_frames(
                 let data = restore_header(track, data);
                 let dur = dur_it.next();
 
-                frames.push_back(Frame { track_num, pts, data, dur });
+                frames.push_back(Frame {
+                    track_num,
+                    pts,
+                    dur,
+                    trim_start: TrackTicks::default(),
+                    trim_end: TrackTicks::default(),
+                    data,
+                });
 
                 // If PTS overflows, end the stream.
                 pts = match pts.checked_add_unsigned(dur) {
                     Some(pts) => pts,
                     None => return Ok(false),
                 };
+            }
+        }
+    }
+
+    // Only Opus uses DiscardPadding for end trimming in Matroska, and its decoder reads the
+    // start delay from Track::delay. Other codecs already trim themselves, so applying it here
+    // would trim Vorbis and AAC twice.
+    if track.is_opus {
+        if let Some(discard) = discard_padding {
+            let magnitude = discard.get().unsigned_abs();
+            let trim = MatroskaTicks::from(magnitude).into_track_ticks(track.track_time_base);
+
+            if discard.get() > 0 {
+                if let Some(frame) = frames.back_mut() {
+                    apply_trim_end(frame, trim, block_duration.is_some());
+                }
+            }
+            else if discard.get() < 0 {
+                if let Some(frame) = frames.get_mut(first_frame) {
+                    apply_trim_start(frame, trim, block_duration.is_some());
+                }
             }
         }
     }

@@ -49,6 +49,8 @@ pub struct TrackState {
     pub(crate) frame_prefix: Box<[u8]>,
     /// Whether the track's content encoding cannot be undone and its frames must be dropped.
     pub(crate) refused: bool,
+    /// Whether the track is Opus, whose codec delay and discard padding are carried here.
+    pub(crate) is_opus: bool,
 }
 
 fn content_encoding_unsupported(
@@ -345,6 +347,8 @@ impl<'s> MkvReader<'s> {
                 .scale(track.track_timestamp_scale)
                 .ok_or(Error::DecodeError("mkv: track timebase is invalid"))?;
 
+            let is_opus = track.codec_id == "A_OPUS";
+
             // Create the track state.
             let state = TrackState {
                 track_num,
@@ -354,6 +358,7 @@ impl<'s> MkvReader<'s> {
                 track_timestamp_scale: track.track_timestamp_scale,
                 frame_prefix: frame_prefix.unwrap_or_default(),
                 refused: refused.is_some(),
+                is_opus,
             };
 
             // Create the track.
@@ -369,6 +374,13 @@ impl<'s> MkvReader<'s> {
             }
 
             tr.with_flags(track.flags);
+
+            if is_opus && track.codec_delay.get() > 0 {
+                // Opus always runs at 48 kHz, and Track::delay is in decoded frames.
+                let delay = (u128::from(track.codec_delay.get()) * 48_000 + 500_000_000)
+                    / 1_000_000_000;
+                tr.with_delay(u32::try_from(delay).unwrap_or(u32::MAX));
+            }
 
             if refused.is_none() {
                 if let Some(codec_params) = make_track_codec_params(track)? {
@@ -577,12 +589,12 @@ impl<'s> MkvReader<'s> {
                             return Ok(true);
                         };
 
-                        // Get block data and duration.
-                        let (data, duration) = match block_type {
-                            MkvElement::SimpleBlock => (self.iter.read_binary()?, None),
+                        // Get block data, duration, and discard padding.
+                        let (data, duration, discard_padding) = match block_type {
+                            MkvElement::SimpleBlock => (self.iter.read_binary()?, None, None),
                             MkvElement::BlockGroup => {
                                 let group = self.iter.read_master_element::<BlockGroupElement>()?;
-                                (group.data, group.duration)
+                                (group.data, group.duration, group.discard_padding)
                             }
                             _ => unreachable!(),
                         };
@@ -591,6 +603,7 @@ impl<'s> MkvReader<'s> {
                         if !extract_frames(
                             &data,
                             duration,
+                            discard_padding,
                             cluster_ts,
                             &self.track_states,
                             &mut self.frames,
@@ -695,12 +708,15 @@ impl FormatReader for MkvReader<'_> {
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(frame) = self.frames.pop_front() {
-                return Ok(Some(Packet::new(
+                let mut packet = Packet::new(
                     frame.track_num,
                     frame.pts.into_ts(),
                     frame.dur.into_dur(),
                     frame.data,
-                )));
+                );
+                packet.trim_start = frame.trim_start.into_dur();
+                packet.trim_end = frame.trim_end.into_dur();
+                return Ok(Some(packet));
             }
 
             if !self.next_element()? {
