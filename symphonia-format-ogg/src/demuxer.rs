@@ -17,7 +17,7 @@ use symphonia_core::io::*;
 use symphonia_core::meta::{Metadata, MetadataLog, MetadataSideData};
 use symphonia_core::support_format;
 
-use log::{debug, info, warn};
+use log::{debug, warn};
 
 use super::common::SideData;
 use super::logical::LogicalStream;
@@ -311,7 +311,7 @@ impl<'s> OggReader<'s> {
         // first page.
         assert!(self.pages.header().is_first_page);
 
-        info!("starting new physical stream");
+        debug!("starting new physical stream");
 
         // The first page of each logical stream, marked with the first page flag, must contain the
         // identification packet for the encapsulated codec bitstream. The first page for each
@@ -331,7 +331,7 @@ impl<'s> OggReader<'s> {
             if let Some(pkt) = self.pages.first_packet() {
                 // If a stream mapper has been detected, create a logical stream with it.
                 if let Some(mapper) = mappings::detect(header.serial, pkt)? {
-                    info!(
+                    debug!(
                         "selected {} mapper for stream with serial={:#x}",
                         mapper.name(),
                         header.serial
@@ -584,5 +584,113 @@ impl FormatReader for OggReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::{Mutex, OnceLock};
+
+    use symphonia_core::checksum::Crc32;
+    use symphonia_core::formats::prelude::*;
+    use symphonia_core::io::{MediaSourceStream, Monitor};
+
+    use super::OggReader;
+
+    #[derive(Default)]
+    struct Capture {
+        records: Vec<(log::Level, String)>,
+    }
+
+    static CAPTURE: OnceLock<Mutex<Capture>> = OnceLock::new();
+
+    struct CaptureLogger;
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if let Some(capture) = CAPTURE.get() {
+                if let Ok(mut capture) = capture.lock() {
+                    capture.records.push((record.level(), record.args().to_string()));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn ogg_page(flags: u8, serial: u32, seq: u32, absgp: u64, payload: &[u8]) -> Vec<u8> {
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(flags);
+        page.extend_from_slice(&absgp.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(1);
+        page.push(payload.len() as u8);
+        page.extend_from_slice(payload);
+
+        let mut crc = Crc32::new(0);
+        crc.process_buf_bytes(&page);
+        let crc = crc.crc();
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    fn test_opus_ogg() -> Vec<u8> {
+        let serial = 0x1234;
+
+        let mut head = Vec::new();
+        head.extend_from_slice(b"OpusHead");
+        head.push(1);
+        head.push(1);
+        head.extend_from_slice(&0u16.to_le_bytes());
+        head.extend_from_slice(&48000u32.to_le_bytes());
+        head.extend_from_slice(&0i16.to_le_bytes());
+        head.push(0);
+
+        let mut tags = Vec::new();
+        tags.extend_from_slice(b"OpusTags");
+        tags.extend_from_slice(&0u32.to_le_bytes());
+        tags.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ogg_page(0x02, serial, 0, 0, &head));
+        file.extend_from_slice(&ogg_page(0x00, serial, 1, 0, &tags));
+        file.extend_from_slice(&ogg_page(0x04, serial, 2, 480, &[0x00, 0x00]));
+        file
+    }
+
+    #[test]
+    fn ogg_logs_stream_setup_at_debug() {
+        static LOGGER: CaptureLogger = CaptureLogger;
+        let _ = CAPTURE.set(Default::default());
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Trace);
+
+        let file = test_opus_ogg();
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let _reader = OggReader::try_new(mss, FormatOptions::default()).unwrap();
+
+        let capture = CAPTURE.get().unwrap().lock().unwrap();
+        let setup: Vec<_> = capture
+            .records
+            .iter()
+            .filter(|(_, msg)| {
+                msg.contains("starting new physical stream") || msg.contains("selected opus mapper")
+            })
+            .collect();
+
+        assert!(!setup.is_empty());
+        for (level, msg) in setup {
+            assert_eq!(*level, log::Level::Debug, "setup line logged at {level}: {msg}");
+        }
     }
 }
