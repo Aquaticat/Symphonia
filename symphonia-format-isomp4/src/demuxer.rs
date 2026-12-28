@@ -1726,7 +1726,7 @@ mod tests {
 
     #[test]
     fn mp4_edit_list_with_two_real_edits_is_ignored() {
-        let file = audio_m4a_file(&[(8, 1000)], Some(&[(3000, 2000), (5000, 5000)]), None, false);
+        let file = audio_m4a_file(&[(8, 1000)], Some(&[(3000, 1000), (3000, 2000)]), None, false);
         let mut reader = open_audio(file);
 
         assert_eq!(reader.tracks()[0].delay, None);
@@ -1746,7 +1746,7 @@ mod tests {
 
     #[test]
     fn mp4_nonsense_edit_list_is_ignored() {
-        let cases: [&[(u64, i64)]; 2] = [&[(1000, 8000)], &[(9000, 0)]];
+        let cases: [&[(u64, i64)]; 2] = [&[(1000, 8000)], &[(7000, 2000)]];
 
         for edit in cases {
             let file = audio_m4a_file(&[(8, 1000)], Some(edit), None, false);
