@@ -193,6 +193,7 @@ fn edit_list_trim(
     movie_timescale: u32,
     media_timescale: u32,
     total: Option<u64>,
+    has_itunsmpb: bool,
 ) -> Option<TrackTrim> {
     let mut edit = None;
     let mut seen_real_edit = false;
@@ -254,15 +255,21 @@ fn edit_list_trim(
             rescale_duration_floor(edit.segment_duration, movie_timescale, media_timescale)?;
 
         if let Some(total) = total {
-            let Some(end) = delay.checked_add(kept)
+            let Some(mut end) = delay.checked_add(kept)
             else {
                 warn!("isomp4: ignoring edit list longer than the track");
                 return None;
             };
 
-            if delay == 0 && kept < total && total - kept <= tolerance {
-                // A whole-track edit that rounds down to the end of the media cuts nothing.
-                kept = total;
+            if !has_itunsmpb
+                && end < total
+                && u128::from(total - end) * u128::from(movie_timescale)
+                    < u128::from(media_timescale)
+            {
+                // A whole-track edit that rounds down to less than one movie tick before the end
+                // of the media cuts nothing.
+                kept = total - delay;
+                end = total;
             }
 
             if end > total && end - total > tolerance {
@@ -297,7 +304,7 @@ fn determine_trim(
     let itun = itunsmpb.and_then(|value| parse_itunsmpb(value, total));
 
     if let Some(elst) = trak.edts.as_ref().and_then(|edts| edts.elst.as_ref()) {
-        let edit = edit_list_trim(elst, movie_timescale, media_timescale, total);
+        let edit = edit_list_trim(elst, movie_timescale, media_timescale, total, itun.is_some());
 
         if let (Some(edit), Some(itun)) = (edit, itun) {
             let start_diff = edit.delay.get().abs_diff(itun.delay.get());
@@ -1931,6 +1938,31 @@ mod tests {
         assert_eq!(reader.tracks()[0].padding, Some(2972));
         assert_eq!(reader.tracks()[0].num_frames, Some(3528));
         assert_eq!(reader.tracks()[0].duration, Some(Duration::new(3528)));
+    }
+
+    #[test]
+    fn mp4_coarse_edit_list_rounds_down_to_end_with_delay() {
+        let file = audio_m4a_file_scaled(
+            &[(8, 1000)],
+            1000,
+            44100,
+            44100,
+            Some(&[(147, 1500)]),
+            None,
+            false,
+        );
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].delay, Some(1500));
+        assert_eq!(reader.tracks()[0].padding, None);
+        assert_eq!(reader.tracks()[0].num_frames, Some(6500));
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(6500)));
+        assert_eq!(reader.tracks()[0].start_ts, Timestamp::new(-1500));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets[7].pts, Timestamp::new(5500));
+        assert_eq!(packets[7].trim_end, Duration::ZERO);
+        assert_eq!(packets[7].dur, Duration::new(1000));
     }
 
     #[test]
