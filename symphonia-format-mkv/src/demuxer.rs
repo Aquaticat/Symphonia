@@ -580,8 +580,7 @@ impl<'s> MkvReader<'s> {
         }
         else {
             let mut from_queue = None;
-            for index in 0..old_frames.len() {
-                let frame = &old_frames[index];
+            for (index, frame) in old_frames.iter().enumerate() {
                 if frame.track_num != id {
                     continue;
                 }
