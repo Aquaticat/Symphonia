@@ -22,7 +22,7 @@ fn decode_32_bit_mid_side_stereo() {
         _ => panic!("expected an audio track"),
     };
 
-    let opts = AudioDecoderOptions { verify: true, ..Default::default() };
+    let opts = AudioDecoderOptions::default().verify(true);
     let mut decoder = FlacDecoder::try_new(&params, &opts).unwrap();
 
     let mut frames = 0u64;
