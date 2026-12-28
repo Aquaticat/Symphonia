@@ -1843,7 +1843,7 @@ pub(crate) struct AttachedFileElement {
     pub(crate) name: Option<String>,
     pub(crate) desc: Option<String>,
     pub(crate) media_type: Option<String>,
-    pub(crate) data: Box<[u8]>,
+    pub(crate) data: Option<Box<[u8]>>,
 }
 
 impl EbmlElement<MkvSchema> for AttachedFileElement {
@@ -1897,14 +1897,11 @@ impl EbmlElement<MkvSchema> for AttachedFileElement {
         if media_type.is_none() {
             log::warn!("missing attached file media-type, leaving out attachment");
         }
+        if data.is_none() {
+            log::warn!("missing attached file data, leaving out attachment");
+        }
 
-        Ok(Self {
-            uid,
-            name,
-            desc,
-            media_type,
-            data: data.ok_or(EbmlError::ElementError("mkv: missing attached file data"))?,
-        })
+        Ok(Self { uid, name, desc, media_type, data })
     }
 }
 
@@ -1923,7 +1920,7 @@ impl EbmlElement<MkvSchema> for AttachmentsElement {
             match header.element_type() {
                 MkvElement::AttachedFile => {
                     let file = it.read_master_element::<AttachedFileElement>()?;
-                    if file.name.is_some() && file.media_type.is_some() {
+                    if file.name.is_some() && file.media_type.is_some() && file.data.is_some() {
                         attached_files.push(file);
                     }
                 }
@@ -1956,7 +1953,7 @@ impl AttachmentsElement {
                     name: file.name.unwrap_or_default(),
                     description: file.desc,
                     media_type: file.media_type,
-                    data: file.data,
+                    data: file.data.unwrap_or_default(),
                 })
             })
             .collect()

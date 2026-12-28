@@ -730,3 +730,15 @@ fn mkv_attachment_without_media_type_opens_and_sounds() {
     assert!(reader.attachments().is_empty());
     opens_and_sounds(&file);
 }
+
+#[test]
+fn mkv_attachment_without_data_opens_and_sounds() {
+    let mut body = ebml_uint(&[0x46, 0xae], 3);
+    body.extend(ebml_string(&[0x46, 0x6e], "invented.txt"));
+    body.extend(ebml_string(&[0x46, 0x60], "text/plain"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert!(reader.attachments().is_empty());
+    opens_and_sounds(&file);
+}
