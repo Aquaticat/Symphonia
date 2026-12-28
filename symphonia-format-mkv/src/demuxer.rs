@@ -506,12 +506,15 @@ impl<'s> MkvReader<'s> {
                 let (Some(time), Some(positions)) = (cue_point.time, &cue_point.positions) else {
                     continue;
                 };
+                let Some(track) = positions.track else {
+                    continue;
+                };
                 if time > ts {
                     break;
                 }
                 target_cue_point = Some((
                     time,
-                    positions.track,
+                    track,
                     positions.cluster_pos,
                     positions.cluster_rel_pos,
                 ));
