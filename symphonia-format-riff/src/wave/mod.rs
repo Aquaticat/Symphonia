@@ -88,7 +88,15 @@ impl<'s> WavReader<'s> {
 
         // When ffmpeg encodes wave to stdout the riff (parent) and data (child) chunk lengths are
         // (2^32)-1 since the size is not known ahead of time.
-        let riff_data_len = if riff_len < u32::MAX { Some(riff_len - 4) } else { None };
+        let mut riff_data_len =
+            if riff_len < u32::MAX { Some(u64::from(riff_len - 4)) } else { None };
+
+        // Some files declare a RIFF length shorter than the actual stream. If the length of the
+        // stream is known, do not let a short RIFF length hide chunks that are present in it.
+        if let Some(stream_len) = mss.byte_len() {
+            let stream_data_len = stream_len.saturating_sub(mss.pos());
+            riff_data_len = Some(riff_data_len.map_or(stream_data_len, |len| len.max(stream_data_len)));
+        }
 
         let mut riff_chunks =
             ChunksReader::<RiffWaveChunks>::new(riff_data_len, ByteOrder::LittleEndian);
@@ -327,5 +335,61 @@ impl FormatReader for WavReader<'_> {
         Self: 's,
     {
         self.reader
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::formats::prelude::*;
+    use symphonia_core::io::MediaSourceStream;
+
+    use super::WavReader;
+
+    fn riff_chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn pcm_wav(riff_len_short_by: u32) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&8000u32.to_le_bytes());
+        fmt.extend_from_slice(&16000u32.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        let fmt = riff_chunk(b"fmt ", &fmt);
+
+        let samples: Vec<u8> = (0..8i16).flat_map(|v| v.to_le_bytes()).collect();
+        let data = riff_chunk(b"data", &samples);
+
+        let body_len = 4 + fmt.len() + data.len();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&((body_len as u32) - riff_len_short_by).to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(&fmt);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    #[test]
+    fn wav_reads_when_riff_length_is_short() {
+        let file = pcm_wav(12);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let mut reader = WavReader::try_new(mss, FormatOptions::default()).unwrap();
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.data.len(), 16);
+        assert!(reader.next_packet().unwrap().is_none());
     }
 }

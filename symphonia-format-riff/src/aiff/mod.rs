@@ -92,7 +92,7 @@ impl<'s> AiffReader<'s> {
         }
 
         let mut riff_chunks =
-            ChunksReader::<RiffAiffChunks>::new(Some(riff_len - 4), ByteOrder::BigEndian);
+            ChunksReader::<RiffAiffChunks>::new(Some(u64::from(riff_len - 4)), ByteOrder::BigEndian);
 
         // Chunks can be read in any order, so collect them to be processed later.
         let mut comm = None;
