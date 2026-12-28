@@ -391,22 +391,25 @@ impl<'s> MkvReader<'s> {
     }
 
     fn seek_track_by_ts(&mut self, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
+        // Queued frames belong to the previous position.
+        self.frames.clear();
+
         log::debug!("seeking track_id={id} to ts={ts}");
 
         // If cues exist, seek to the nearest cue point.
         if let Some(cues) = &self.cues {
             let mut target_cue_point = None;
 
-            // Cue points store timestamps in Matroska ticks while the timestamp being seeked to is
-            // in signed Track ticks. Convert to unsigned Matroska ticks for iterating the cue
-            // points. If the timestamp is negative, then this is an error because cue points only
-            // contain unsigned Matroska ticks.
+            // Cue points store timestamps in segment ticks while the timestamp being seeked to
+            // is in signed Track ticks. Convert to unsigned ticks for iterating the cue points.
+            // If the timestamp is negative, then this is an error because cue points only
+            // contain unsigned ticks.
             let ts = SignedTrackTicks::from(ts)
                 .try_into_matroska_ticks(tb)
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
-                if cue_point.time > ts {
+                if cue_point.time > SegmentTicks::from(ts.get()) {
                     break;
                 }
                 target_cue_point = Some(cue_point);
@@ -437,11 +440,8 @@ impl<'s> MkvReader<'s> {
                 _ => return seek_error(SeekErrorKind::Unseekable),
             };
 
-            // Convert the cue point's timestamp (Matroska ticks) into Segment ticks for the cluster
-            // state.
-            let timestamp = target_cue_point.time.into_segment_ticks(
-                self.media_info.time_base.expect("media info time base always populated"),
-            );
+            // CueTime is already in segment ticks, like the cluster timestamp.
+            let timestamp = target_cue_point.time;
 
             // Update the current cluster metadata.
             self.current_cluster =
@@ -697,3 +697,7 @@ impl From<EbmlError> for Error {
         Error::DecodeError(msg)
     }
 }
+
+#[cfg(test)]
+#[path = "demuxer_tests.rs"]
+mod tests;
