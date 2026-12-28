@@ -2056,7 +2056,10 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
                     display.push(it.read_master_element::<EditionDisplayElement>()?)
                 }
                 MkvElement::ChapterAtom => {
-                    chapters.push(it.read_master_element::<ChapterAtomElement>()?)
+                    let chapter = it.read_master_element::<ChapterAtomElement>()?;
+                    if chapter.time_start.is_some() {
+                        chapters.push(chapter);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -2170,7 +2173,7 @@ pub(crate) struct ChapterAtomElement {
     #[allow(dead_code)]
     pub(crate) is_enabled: bool,
     pub(crate) is_hidden: bool,
-    pub(crate) time_start: MatroskaTicks,
+    pub(crate) time_start: Option<MatroskaTicks>,
     pub(crate) time_end: Option<MatroskaTicks>,
     pub(crate) skip_type: Option<u8>,
     pub(crate) display: Box<[ChapterDisplayElement]>,
@@ -2228,7 +2231,10 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
                     };
                 }
                 MkvElement::ChapterAtom => {
-                    chapters.push(it.read_master_element::<ChapterAtomElement>()?);
+                    let chapter = it.read_master_element::<ChapterAtomElement>()?;
+                    if chapter.time_start.is_some() {
+                        chapters.push(chapter);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -2240,13 +2246,15 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
         if uid.is_none() {
             log::warn!("missing chapter uid, keeping chapter without a uid");
         }
+        if time_start.is_none() {
+            log::warn!("missing chapter atom time start, leaving out chapter");
+        }
 
         Ok(Self {
             uid,
             is_enabled,
             is_hidden,
-            time_start: time_start
-                .ok_or(EbmlError::ElementError("mkv: missing chapter atom time start"))?,
+            time_start,
             time_end,
             skip_type,
             display: display.into_boxed_slice(),
@@ -2312,7 +2320,7 @@ impl ChapterAtomElement {
         }
 
         let chapter = Chapter {
-            start_time: Time::from_nanos_u64(self.time_start.get()),
+            start_time: Time::from_nanos_u64(self.time_start.unwrap_or_default().get()),
             end_time: self.time_end.map(|t| Time::from_nanos_u64(t.get())),
             start_byte: None,
             end_byte: None,
