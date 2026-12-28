@@ -307,13 +307,20 @@ impl SignedTrackTicks {
         self.0.checked_sub_unsigned(other.0).map(SignedTrackTicks)
     }
 
-    /// Try to convert Segment ticks to Matroska ticks using the track timebase.
+    /// Try to convert Track ticks into Segment ticks using the track and segment timebases.
     #[inline]
-    pub fn try_into_matroska_ticks(self, track_time_base: TimeBase) -> Option<MatroskaTicks> {
-        if self.0.is_negative() {
-            return None;
-        }
-        (self.0 as u64).checked_mul(u64::from(track_time_base.numer.get())).map(MatroskaTicks)
+    pub fn try_into_segment_ticks(
+        self,
+        track_time_base: TimeBase,
+        segment_time_base: TimeBase,
+    ) -> Option<SegmentTicks> {
+        let ticks = u64::try_from(self.0).ok()?;
+        let value = u128::from(ticks)
+            * u128::from(track_time_base.numer.get())
+            * u128::from(segment_time_base.denom.get());
+        let divisor =
+            u128::from(track_time_base.denom.get()) * u128::from(segment_time_base.numer.get());
+        u64::try_from(value / divisor).ok().map(SegmentTicks)
     }
 }
 

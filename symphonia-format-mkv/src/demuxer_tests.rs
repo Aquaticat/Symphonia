@@ -40,6 +40,8 @@ struct Layout {
     rate: u32,
     /// Number of channels.
     channels: u16,
+    /// Timestamp scale in nanoseconds.
+    timestamp_scale: u64,
 }
 
 /// The bytes of one invented file and its cluster size in bytes.
@@ -154,7 +156,7 @@ fn build(layout: Layout) -> InventedFile {
         body.extend(ebml_uint(&[0x42, 0x85], 2));
         body
     });
-    let mut info_body = ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000);
+    let mut info_body = ebml_uint(&[0x2A, 0xD7, 0xB1], layout.timestamp_scale);
     info_body.extend(ebml_string(&[0x4D, 0x80], "test"));
     info_body.extend(ebml_string(&[0x57, 0x41], "test"));
     info_body.extend(ebml_float(&[0x44, 0x89], (layout.clusters * 1000) as f64));
@@ -163,7 +165,7 @@ fn build(layout: Layout) -> InventedFile {
     track_body.extend(ebml_uint(&[0x73, 0xC5], 1));
     track_body.extend(ebml_uint(&[0x83], 2));
     track_body.extend(ebml_string(&[0x86], "A_PCM/INT/LIT"));
-    track_body.extend(ebml_uint(&[0x23, 0xE3, 0x83], 10_000_000));
+    track_body.extend(ebml_uint(&[0x23, 0xE3, 0x83], 10 * layout.timestamp_scale));
     let mut audio_body = ebml_float(&[0xB5], f64::from(layout.rate));
     audio_body.extend(ebml_uint(&[0x9F], u64::from(layout.channels)));
     audio_body.extend(ebml_uint(&[0x62, 0x64], 16));
@@ -257,7 +259,8 @@ fn open_bytes(bytes: &[u8]) -> MkvReader<'static> {
 fn read_from_place(reader: &mut MkvReader<'_>, place: i64) {
     let mut previous: Option<i64> = None;
     loop {
-        let Some(packet) = reader.next_packet().expect("a packet or the end") else {
+        let Some(packet) = reader.next_packet().expect("a packet or the end")
+        else {
             break;
         };
         if packet.track_id != 1 {
@@ -289,8 +292,14 @@ fn seek_and_check(file: &[u8], place: i64) {
 
 #[test]
 fn cues_with_relative_positions_land_at_or_before_each_place() {
-    let layout =
-        Layout { clusters: 6, cues: Cues::WithRelative, laces: 1, rate: 1000, channels: 1 };
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::WithRelative,
+        laces: 1,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
     let file = build(layout).bytes;
     for place in [500, 2000, 1990, 5500] {
         seek_and_check(&file, place);
@@ -298,9 +307,35 @@ fn cues_with_relative_positions_land_at_or_before_each_place() {
 }
 
 #[test]
+fn cues_land_with_timestamp_scales_other_than_one_millisecond() {
+    for timestamp_scale in [22_675, 20_833] {
+        for cues in [Cues::WithRelative, Cues::WithoutRelative] {
+            let layout = Layout {
+                clusters: 6,
+                cues,
+                laces: 1,
+                rate: 1000,
+                channels: 1,
+                timestamp_scale,
+            };
+            let file = build(layout).bytes;
+            for place in [500, 2000, 1990, 5500] {
+                seek_and_check(&file, place);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_seek_drops_frames_queued_before_it() {
-    let layout =
-        Layout { clusters: 6, cues: Cues::WithoutRelative, laces: 4, rate: 1000, channels: 1 };
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::WithoutRelative,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
     let file = build(layout).bytes;
     let mut reader = open_bytes(&file);
     let first = reader
@@ -324,7 +359,14 @@ fn drain(reader: &mut MkvReader<'_>) {
 #[test]
 fn places_land_after_reading_to_the_end() {
     for cues in [Cues::WithRelative, Cues::WithoutRelative, Cues::None] {
-        let layout = Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1 };
+        let layout = Layout {
+            clusters: 6,
+            cues,
+            laces: 1,
+            rate: 1000,
+            channels: 1,
+            timestamp_scale: 1_000_000,
+        };
         let file = build(layout).bytes;
         let mut reader = open_bytes(&file);
         drain(&mut reader);
@@ -349,14 +391,19 @@ fn places_land_after_reading_to_the_end() {
 #[test]
 fn a_place_after_the_end_is_refused_and_seeking_still_works() {
     for cues in [Cues::WithRelative, Cues::WithoutRelative, Cues::None] {
-        let layout = Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1 };
+        let layout = Layout {
+            clusters: 6,
+            cues,
+            laces: 1,
+            rate: 1000,
+            channels: 1,
+            timestamp_scale: 1_000_000,
+        };
         let file = build(layout).bytes;
         let mut reader = open_bytes(&file);
         drain(&mut reader);
-        let refused = reader.seek(
-            SeekMode::Accurate,
-            SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 },
-        );
+        let refused = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 });
         assert!(
             matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
             "a place after the end answered {refused:?}"
@@ -371,8 +418,14 @@ fn a_place_after_the_end_is_refused_and_seeking_still_works() {
 
 #[test]
 fn a_laced_block_seeks_back_after_the_end() {
-    let layout =
-        Layout { clusters: 4, cues: Cues::WithRelative, laces: 4, rate: 1000, channels: 1 };
+    let layout = Layout {
+        clusters: 4,
+        cues: Cues::WithRelative,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
     let file = build(layout).bytes;
     let mut reader = open_bytes(&file);
     drain(&mut reader);
@@ -385,15 +438,18 @@ fn a_laced_block_seeks_back_after_the_end() {
 
 #[test]
 fn a_middle_seek_with_cues_reads_only_a_few_clusters() {
-    let layout =
-        Layout { clusters: 64, cues: Cues::WithRelative, laces: 1, rate: 48_000, channels: 2 };
+    let layout = Layout {
+        clusters: 64,
+        cues: Cues::WithRelative,
+        laces: 1,
+        rate: 48_000,
+        channels: 2,
+        timestamp_scale: 1_000_000,
+    };
     let invented = build(layout);
     let read_bytes = Arc::new(AtomicU64::new(0));
-    let source = CountedSource {
-        bytes: invented.bytes,
-        position: 0,
-        read_bytes: Arc::clone(&read_bytes),
-    };
+    let source =
+        CountedSource { bytes: invented.bytes, position: 0, read_bytes: Arc::clone(&read_bytes) };
     let mut reader = open(source);
     drain(&mut reader);
     read_bytes.store(0, Ordering::Relaxed);

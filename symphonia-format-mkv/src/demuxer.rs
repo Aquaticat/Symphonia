@@ -419,15 +419,17 @@ impl<'s> MkvReader<'s> {
             let mut target_cue_point = None;
 
             // Cue points store timestamps in segment ticks while the timestamp being seeked to
-            // is in signed Track ticks. Convert to unsigned ticks for iterating the cue points.
+            // is in signed Track ticks. Convert to segment ticks for iterating the cue points.
             // If the timestamp is negative, then this is an error because cue points only
             // contain unsigned ticks.
+            let segment_time_base =
+                self.media_info.time_base.expect("media info time base always populated");
             let ts = SignedTrackTicks::from(ts)
-                .try_into_matroska_ticks(tb)
+                .try_into_segment_ticks(tb, segment_time_base)
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
-                if cue_point.time > SegmentTicks::from(ts.get()) {
+                if cue_point.time > ts {
                     break;
                 }
                 target_cue_point = Some(cue_point);
