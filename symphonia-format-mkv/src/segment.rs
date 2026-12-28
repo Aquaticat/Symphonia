@@ -1641,7 +1641,10 @@ impl EbmlElement<MkvSchema> for TagElement {
                     targets = Some(it.read_master_element::<TargetsElement>()?);
                 }
                 MkvElement::SimpleTag => {
-                    simple_tags.push(it.read_master_element::<SimpleTagElement>()?);
+                    let simple_tag = it.read_master_element::<SimpleTagElement>()?;
+                    if simple_tag.name.is_some() {
+                        simple_tags.push(simple_tag);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -1755,7 +1758,7 @@ impl EbmlElement<MkvSchema> for TargetsElement {
 
 #[derive(Debug)]
 pub(crate) struct SimpleTagElement {
-    pub(crate) name: Box<str>,
+    pub(crate) name: Option<Box<str>>,
     pub(crate) value: Option<RawValue>,
     #[allow(dead_code)]
     pub(crate) is_default: bool,
@@ -1806,7 +1809,10 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
                     // Simple tag elements exist at a depth >= 3. Only support 3 levels of nesting
                     // as this is enough to support Matroska's standardized tagging scheme.
                     if hdr.depth() < 6 {
-                        sub_tags.push(it.read_master_element::<SimpleTagElement>()?);
+                        let sub_tag = it.read_master_element::<SimpleTagElement>()?;
+                        if sub_tag.name.is_some() {
+                            sub_tags.push(sub_tag);
+                        }
                     }
                 }
                 other => {
@@ -1816,8 +1822,12 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
             }
         }
 
+        if name.is_none() {
+            log::warn!("missing tag name, leaving out tag");
+        }
+
         Ok(Self {
-            name: name.ok_or(EbmlError::ElementError("mkv: missing tag name"))?.into_boxed_str(),
+            name: name.map(|it| it.into_boxed_str()),
             value,
             lang,
             lang_bcp47,

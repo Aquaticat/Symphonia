@@ -679,3 +679,14 @@ fn mkv_cue_position_without_position_opens_and_seeks() {
     void_all(&mut file, &[0xf1]);
     cue_seek_lands(&file);
 }
+
+fn tags_extra(tag_body: &[u8]) -> Vec<u8> {
+    ebml(&[0x12, 0x54, 0xc3, 0x67], &ebml(&[0x73, 0x73], &ebml(&[0x67, 0xc8], tag_body)))
+}
+
+#[test]
+fn mkv_tag_without_name_opens_and_sounds() {
+    let extra = tags_extra(&ebml_string(&[0x44, 0x87], "Invented value"));
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
