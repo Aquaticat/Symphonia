@@ -697,3 +697,80 @@ impl From<EbmlError> for Error {
         Error::DecodeError(msg)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::errors::Result;
+    use symphonia_core::formats::FormatOptions;
+    use symphonia_core::io::{MediaSourceStream, MediaSourceStreamOptions};
+
+    use super::MkvReader;
+
+    fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 8 + payload.len());
+        out.extend_from_slice(id);
+        out.push(0x01);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes()[1..]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_header() -> Vec<u8> {
+        element(&[0x1a, 0x45, 0xdf, 0xa3], &element(&[0x42, 0x82], b"matroska"))
+    }
+
+    fn info(payload: &[u8]) -> Vec<u8> {
+        element(&[0x15, 0x49, 0xa9, 0x66], payload)
+    }
+
+    fn info_with_apps() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&element(&[0x4d, 0x80], b"invented muxer"));
+        payload.extend_from_slice(&element(&[0x57, 0x41], b"invented writer"));
+        info(&payload)
+    }
+
+    fn track_entry(flag_default: Option<u8>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&element(&[0xd7], &[1]));
+        payload.extend_from_slice(&element(&[0x73, 0xc5], &[1]));
+        payload.extend_from_slice(&element(&[0x86], b"V_INVENTED"));
+        if let Some(value) = flag_default {
+            payload.extend_from_slice(&element(&[0x88], &[value]));
+        }
+        element(&[0xae], &payload)
+    }
+
+    fn tracks(flag_default: Option<u8>) -> Vec<u8> {
+        element(&[0x16, 0x54, 0xae, 0x6b], &track_entry(flag_default))
+    }
+
+    fn file_with_info(info: Vec<u8>) -> Vec<u8> {
+        let mut segment = info;
+        segment.extend_from_slice(&tracks(None));
+        let mut file = ebml_header();
+        file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    fn read_mkv(bytes: Vec<u8>) -> Result<MkvReader<'static>> {
+        let mss = MediaSourceStream::new(
+            Box::new(Cursor::new(bytes)),
+            MediaSourceStreamOptions::default(),
+        );
+        MkvReader::try_new(mss, FormatOptions::default())
+    }
+
+    #[test]
+    fn mkv_without_muxing_or_writing_app_opens() {
+        let missing_muxing = info(&element(&[0x57, 0x41], b"invented writer"));
+        let missing_writing = info(&element(&[0x4d, 0x80], b"invented muxer"));
+
+        let _ = read_mkv(file_with_info(info_with_apps())).unwrap();
+        let _ = read_mkv(file_with_info(missing_muxing)).unwrap();
+        let _ = read_mkv(file_with_info(missing_writing)).unwrap();
+        let _ = read_mkv(file_with_info(info(&[]))).unwrap();
+    }
+}
