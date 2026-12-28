@@ -599,6 +599,47 @@ fn a_laced_block_seeks_back_and_forward_without_cues() {
 }
 
 #[test]
+fn seeking_to_the_last_frame_seen_lands_at_that_frame() {
+    let file = build(sound_layout(Cues::None)).bytes;
+    let mut reader = open_bytes(&file);
+    read_until(&mut reader, 2500);
+    seek_and_read(&mut reader, 2500);
+}
+
+#[test]
+fn seeking_inside_the_last_frame_seen_lands_at_or_before_it() {
+    let file = build(sound_layout(Cues::None)).bytes;
+    let mut reader = open_bytes(&file);
+    read_until(&mut reader, 2500);
+    seek_and_read(&mut reader, 2505);
+}
+
+#[test]
+fn a_queued_laced_frame_before_the_last_seen_frame_answers_without_reading() {
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::None,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let file = build(layout).bytes;
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let source = CountedSource { bytes: file, position: 0, read_bytes: Arc::clone(&read_bytes) };
+    let mut reader = open(source);
+    read_until(&mut reader, 2445);
+    read_bytes.store(0, Ordering::Relaxed);
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(2465), track_id: 1 })
+        .expect("the seek lands");
+    assert_eq!(landed.actual_ts.get(), 2460, "landed at {}", landed.actual_ts.get());
+    let read = read_bytes.load(Ordering::Relaxed);
+    assert_eq!(read, 0, "read {read} bytes for a queued frame");
+    read_from_place(&mut reader, 2465);
+}
+
+#[test]
 fn a_forward_seek_without_cues_from_the_middle_does_not_reread_clusters() {
     let layout = Layout {
         clusters: 64,
