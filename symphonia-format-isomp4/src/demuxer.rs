@@ -861,21 +861,25 @@ mod tests {
         stsd.extend_from_slice(&atom(b".mp3", &entry));
 
         let mut stts = Vec::new();
+        push_u32(&mut stts, 0);
         push_u32(&mut stts, 1);
         push_u32(&mut stts, 4);
         push_u32(&mut stts, 500);
 
         let mut stsc = Vec::new();
+        push_u32(&mut stsc, 0);
         push_u32(&mut stsc, 1);
         push_u32(&mut stsc, 1);
         push_u32(&mut stsc, 4);
         push_u32(&mut stsc, 1);
 
         let mut stsz = Vec::new();
+        push_u32(&mut stsz, 0);
         push_u32(&mut stsz, 4);
         push_u32(&mut stsz, 4);
 
         let mut stco = Vec::new();
+        push_u32(&mut stco, 0);
         push_u32(&mut stco, 1);
         push_u32(&mut stco, chunk_offset);
 
