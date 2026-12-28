@@ -703,7 +703,7 @@ mod tests {
     use std::io::Cursor;
 
     use symphonia_core::errors::Result;
-    use symphonia_core::formats::FormatOptions;
+    use symphonia_core::formats::{FormatOptions, FormatReader};
     use symphonia_core::io::{MediaSourceStream, MediaSourceStreamOptions};
 
     use super::MkvReader;
@@ -755,6 +755,24 @@ mod tests {
         file
     }
 
+    fn chapters_without_uid() -> Vec<u8> {
+        let mut chapter = Vec::new();
+        chapter.extend_from_slice(&element(&[0x73, 0xc4], &[7]));
+        chapter.extend_from_slice(&element(&[0x91], &[0]));
+        chapter.extend_from_slice(&element(&[0x80], &element(&[0x85], b"Invented chapter")));
+        let edition = element(&[0x45, 0xb9], &element(&[0xb6], &chapter));
+        element(&[0x10, 0x43, 0xa7, 0x70], &edition)
+    }
+
+    fn file_with_chapters(chapters: Vec<u8>) -> Vec<u8> {
+        let mut segment = info_with_apps();
+        segment.extend_from_slice(&chapters);
+        segment.extend_from_slice(&tracks(None));
+        let mut file = ebml_header();
+        file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
     fn read_mkv(bytes: Vec<u8>) -> Result<MkvReader<'static>> {
         let mss = MediaSourceStream::new(
             Box::new(Cursor::new(bytes)),
@@ -772,5 +790,11 @@ mod tests {
         let _ = read_mkv(file_with_info(missing_muxing)).unwrap();
         let _ = read_mkv(file_with_info(missing_writing)).unwrap();
         let _ = read_mkv(file_with_info(info(&[]))).unwrap();
+    }
+
+    #[test]
+    fn mkv_chapter_edition_without_uid_opens() {
+        let reader = read_mkv(file_with_chapters(chapters_without_uid())).unwrap();
+        assert_eq!(reader.chapters().unwrap().items.len(), 1);
     }
 }
