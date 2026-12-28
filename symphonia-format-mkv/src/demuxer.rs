@@ -97,9 +97,19 @@ pub struct MkvReader<'s> {
     cues: Option<CuesElement>,
     current_cluster: Option<ClusterState>,
     frames: VecDeque<Frame>,
+    /// The start and end of the last frame seen for each track, by track number.
+    last_frames: HashMap<u32, FrameSpan>,
     /// Iterator state and cluster state at the start of the first cluster.
     start_state: EbmlIteratorState<MkvSchema>,
     start_cluster: Option<ClusterState>,
+}
+
+#[derive(Copy, Clone)]
+struct FrameSpan {
+    /// The frame's presentation timestamp.
+    start: SignedTrackTicks,
+    /// The frame's end timestamp, unless it overflows.
+    end: Option<SignedTrackTicks>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -424,36 +434,33 @@ impl<'s> MkvReader<'s> {
             cues,
             current_cluster,
             frames: VecDeque::new(),
+            last_frames: HashMap::new(),
             start_state,
             start_cluster,
         })
     }
 
     fn seek_track_by_ts_forward(&mut self, track_id: u32, ts: Timestamp) -> Result<SeekedTo> {
-        let actual_ts = 'out: loop {
-            // Skip frames from the buffer until the given timestamp
-            while let Some(frame) = self.frames.front() {
-                let next_frame_pts = frame
-                    .pts
-                    .into_ts()
-                    .checked_add(frame.dur.into_dur())
-                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
-
-                if next_frame_pts >= ts && frame.track_num == track_id {
-                    break 'out frame.pts.into_ts();
+        loop {
+            // Skip frames from the buffer until the given timestamp.
+            let front = self.frames.front().map(|frame| {
+                let pts = frame.pts.into_ts();
+                let next = pts.checked_add(frame.dur.into_dur());
+                (frame.track_num, pts, next)
+            });
+            if let Some((frame_track, pts, next_frame_pts)) = front {
+                let next_frame_pts =
+                    next_frame_pts.ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+                if next_frame_pts >= ts && frame_track == track_id {
+                    return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: pts });
                 }
-                else {
-                    self.frames.pop_front();
-                }
+                self.frames.pop_front();
             }
-
-            if !self.next_element()? {
+            else if !self.next_element()? {
                 // There are no more elements.
                 return Err(Error::SeekError(SeekErrorKind::OutOfRange));
             }
-        };
-
-        Ok(SeekedTo { track_id, required_ts: ts, actual_ts })
+        }
     }
 
     fn seek_track_by_ts_atomic(
@@ -467,18 +474,21 @@ impl<'s> MkvReader<'s> {
         if self.iter.parent().is_none() {
             self.iter.restore_state(&self.start_state)?;
             self.current_cluster = self.start_cluster;
+            self.last_frames.clear();
         }
 
-        // Save the iterator, cluster, and queued frame states to restore in-case of an error.
+        // Save the iterator, cluster, queued frame, and last frame states to restore on error.
         let iter_state = self.iter.save_state();
         let cluster_state = self.current_cluster;
-        let frames = std::mem::take(&mut self.frames);
+        let last_frames = self.last_frames.clone();
+        let mut frames = std::mem::take(&mut self.frames);
 
-        match self.seek_track_by_ts(id, tb, ts) {
+        match self.seek_track_by_ts(id, tb, ts, &mut frames) {
             Err(err) => {
-                // Restore saved iterator, cluster, and queued frame states.
+                // Restore saved iterator, cluster, queued frame, and last frame states.
                 self.iter.restore_state(&iter_state)?;
                 self.current_cluster = cluster_state;
+                self.last_frames = last_frames;
                 self.frames = frames;
                 Err(err)
             }
@@ -486,8 +496,16 @@ impl<'s> MkvReader<'s> {
         }
     }
 
-    fn seek_track_by_ts(&mut self, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
+    fn seek_track_by_ts(
+        &mut self,
+        id: u32,
+        tb: TimeBase,
+        ts: Timestamp,
+        old_frames: &mut VecDeque<Frame>,
+    ) -> Result<SeekedTo> {
         log::debug!("seeking track_id={id} to ts={ts}");
+        let place = SignedTrackTicks::from(ts);
+        let mut cue_led = false;
 
         // If cues exist, seek to the nearest cue point.
         if let Some(cues) = &self.cues {
@@ -499,7 +517,7 @@ impl<'s> MkvReader<'s> {
             // contain unsigned ticks.
             let segment_time_base =
                 self.media_info.time_base.expect("media info time base always populated");
-            let ts = SignedTrackTicks::from(ts)
+            let target_ts = place
                 .try_into_segment_ticks(tb, segment_time_base)
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
@@ -512,13 +530,14 @@ impl<'s> MkvReader<'s> {
                 else {
                     continue;
                 };
-                if time > ts {
+                if time > target_ts {
                     break;
                 }
                 target_cue_point = Some((time, track, cluster_pos, positions.cluster_rel_pos));
             }
 
             if let Some((timestamp, track, cluster_pos, cluster_rel_pos)) = target_cue_point {
+                cue_led = true;
                 log::debug!(
                     "found cue point: track_id={}, ts={}, seg_pos={}",
                     track.get(),
@@ -553,6 +572,40 @@ impl<'s> MkvReader<'s> {
                 if let Some(cluster_rel_pos) = cluster_rel_pos {
                     self.iter.seek_to_child(cluster_rel_pos)?;
                 }
+            }
+        }
+
+        if cue_led {
+            self.last_frames.clear();
+        }
+        else {
+            let mut from_queue = None;
+            for (index, frame) in old_frames.iter().enumerate() {
+                if frame.track_num != id {
+                    continue;
+                }
+                let end = frame.pts.checked_add_unsigned(frame.dur);
+                if frame.pts <= place && end.is_none_or(|end| end >= place) {
+                    from_queue = Some((index, frame.pts.into_ts()));
+                    break;
+                }
+            }
+            if let Some((index, actual_ts)) = from_queue {
+                for _ in 0..index {
+                    old_frames.pop_front();
+                }
+                self.frames = std::mem::take(old_frames);
+                return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts });
+            }
+
+            let can_continue = self
+                .last_frames
+                .get(&id)
+                .is_some_and(|span| span.start < place && span.end.is_some_and(|end| end <= place));
+            if !can_continue {
+                self.iter.restore_state(&self.start_state)?;
+                self.current_cluster = self.start_cluster;
+                self.last_frames.clear();
             }
         }
 
@@ -626,14 +679,26 @@ impl<'s> MkvReader<'s> {
                         };
 
                         // Extract frames.
-                        if !extract_frames(
+                        let first_new = self.frames.len();
+                        let extracted = extract_frames(
                             &data,
                             duration,
                             discard_padding,
                             cluster_ts,
                             &self.track_states,
                             &mut self.frames,
-                        )? {
+                        )?;
+                        let last_new = self.frames.len();
+                        for index in first_new..last_new {
+                            let frame = &self.frames[index];
+                            let span = FrameSpan {
+                                start: frame.pts,
+                                end: frame.pts.checked_add_unsigned(frame.dur),
+                            };
+                            let track_num = frame.track_num;
+                            self.last_frames.insert(track_num, span);
+                        }
+                        if !extracted {
                             warn!("pts for block is too large");
                             return Ok(false);
                         }
