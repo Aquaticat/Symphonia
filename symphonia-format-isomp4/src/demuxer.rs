@@ -294,15 +294,36 @@ fn determine_trim(
     total: Option<u64>,
     itunsmpb: Option<&str>,
 ) -> Option<TrackTrim> {
+    let itun = itunsmpb.and_then(|value| parse_itunsmpb(value, total));
+
     if let Some(elst) = trak.edts.as_ref().and_then(|edts| edts.elst.as_ref()) {
-        return edit_list_trim(elst, movie_timescale, media_timescale, total);
+        let edit = edit_list_trim(elst, movie_timescale, media_timescale, total);
+
+        if let (Some(edit), Some(itun)) = (edit, itun) {
+            let start_diff = edit.delay.get().abs_diff(itun.delay.get());
+
+            let end_diff = match (edit.duration, itun.duration) {
+                (Some(edit_dur), Some(itun_dur)) => {
+                    let edit_end = edit.delay.get().saturating_add(edit_dur.get());
+                    let itun_end = itun.delay.get().saturating_add(itun_dur.get());
+                    Some(edit_end.abs_diff(itun_end))
+                }
+                _ => None,
+            };
+
+            let within_tick = |diff: u64| {
+                u128::from(diff) * u128::from(movie_timescale) <= u128::from(media_timescale)
+            };
+
+            if within_tick(start_diff) && end_diff.is_some_and(within_tick) {
+                return Some(itun);
+            }
+        }
+
+        return edit;
     }
 
-    if let Some(itunsmpb) = itunsmpb {
-        return parse_itunsmpb(itunsmpb, total);
-    }
-
-    None
+    itun
 }
 
 fn apply_track_trim(track: &mut Track, trim: TrackTrim, total: Option<u64>, media_timescale: u32) {
@@ -1862,6 +1883,54 @@ mod tests {
         assert_eq!(packets[0].trim_start, Duration::ZERO);
         assert_eq!(packets[0].trim_end, Duration::ZERO);
         assert_eq!(packets[0].dur, Duration::new(1024));
+    }
+
+    #[test]
+    fn mp4_itunsmpb_exact_wins_within_movie_tick() {
+        let comment = format!(" 00000000 {:08X} {:08X} {:016X} 00000000", 1500, 3000, 3500);
+        let file = audio_m4a_file_scaled(
+            &[(8, 1000)],
+            1000,
+            44100,
+            44100,
+            Some(&[(79, 1510)]),
+            Some(&comment),
+            false,
+        );
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].delay, Some(1500));
+        assert_eq!(reader.tracks()[0].padding, Some(3000));
+        assert_eq!(reader.tracks()[0].num_frames, Some(3500));
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(3500)));
+        assert_eq!(reader.tracks()[0].start_ts, Timestamp::new(-1500));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets[0].pts, Timestamp::new(-1500));
+        assert_eq!(packets[0].trim_start, Duration::new(1000));
+        assert_eq!(packets[1].pts, Timestamp::new(-500));
+        assert_eq!(packets[1].trim_start, Duration::new(500));
+        assert_eq!(packets[1].dur, Duration::new(500));
+    }
+
+    #[test]
+    fn mp4_edit_list_wins_when_itunsmpb_disagrees_beyond_tick() {
+        let comment = format!(" 00000000 {:08X} {:08X} {:016X} 00000000", 1500, 3100, 3400);
+        let file = audio_m4a_file_scaled(
+            &[(8, 1000)],
+            1000,
+            44100,
+            44100,
+            Some(&[(80, 1500)]),
+            Some(&comment),
+            false,
+        );
+        let reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].delay, Some(1500));
+        assert_eq!(reader.tracks()[0].padding, Some(2972));
+        assert_eq!(reader.tracks()[0].num_frames, Some(3528));
+        assert_eq!(reader.tracks()[0].duration, Some(Duration::new(3528)));
     }
 
     #[test]
