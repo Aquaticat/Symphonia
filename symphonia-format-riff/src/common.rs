@@ -58,8 +58,8 @@ pub struct ChunksReader<T: ParseChunkTag> {
 }
 
 impl<T: ParseChunkTag> ChunksReader<T> {
-    pub fn new(len: Option<u32>, byte_order: ByteOrder) -> Self {
-        ChunksReader { len: len.map(u64::from), byte_order, consumed: 0, phantom: PhantomData }
+    pub fn new(len: Option<u64>, byte_order: ByteOrder) -> Self {
+        ChunksReader { len, byte_order, consumed: 0, phantom: PhantomData }
     }
 
     pub fn next<B: ReadBytes>(&mut self, reader: &mut B) -> Result<Option<T>> {

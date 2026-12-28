@@ -625,6 +625,11 @@ impl<R: ReadAtom> AtomIterator<R> {
         self.pending.as_ref()
     }
 
+    /// Restore a previously read atom as the pending atom.
+    pub(crate) fn restart_atom(&mut self, atom: AtomHeader) {
+        self.pending = Some(atom);
+    }
+
     /// Read the header of the next atom.
     ///
     /// Once an atom header is read its body must be read with `read_atom`, discarded with
