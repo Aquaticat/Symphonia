@@ -635,18 +635,14 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             match EbmlElementHeader::read(&mut self.reader, depth, &self.schema) {
                 Ok(header) => {
                     let fits_parent = parent_end
-                        .map(|parent_end| {
-                            header.end().map_or(true, |end| end <= parent_end)
-                        })
+                        .map(|parent_end| header.end().map_or(true, |end| end <= parent_end))
                         .unwrap_or(true);
                     if fits_parent && header.is_valid(parent_id) == Some(true) {
                         self.current = Some(header);
                         return Ok(self.current.as_ref());
                     }
                 }
-                Err(EbmlError::IoError(err))
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
+                Err(EbmlError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
                     break;
                 }
                 Err(EbmlError::IoError(err)) => return Err(EbmlError::IoError(err)),
