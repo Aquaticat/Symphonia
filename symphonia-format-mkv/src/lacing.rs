@@ -136,6 +136,17 @@ impl FrameDurationIter {
     }
 }
 
+fn restore_header(track: &TrackState, data: Box<[u8]>) -> Box<[u8]> {
+    if track.frame_prefix.is_empty() {
+        return data;
+    }
+
+    let mut buf = Vec::with_capacity(track.frame_prefix.len() + data.len());
+    buf.extend_from_slice(&track.frame_prefix);
+    buf.extend_from_slice(&data);
+    buf.into_boxed_slice()
+}
+
 pub(crate) fn extract_frames(
     block: &[u8],
     block_duration: Option<TrackTicks>,
@@ -161,6 +172,7 @@ pub(crate) fn extract_frames(
     match lacing {
         Lacing::None => {
             let data = reader.read_boxed_slice_exact(block.len() - reader.pos() as usize)?;
+            let data = restore_header(track, data);
             let dur = FrameDurationIter::new(block_duration, track, 1).next();
             frames.push_back(Frame { track_num, pts, data, dur });
         }
@@ -187,6 +199,7 @@ pub(crate) fn extract_frames(
 
             for frame_size in sizes {
                 let data = reader.read_boxed_slice_exact(frame_size as usize)?;
+                let data = restore_header(track, data);
                 let dur = dur_it.next();
 
                 frames.push_back(Frame { track_num, pts, data, dur });
@@ -201,6 +214,7 @@ pub(crate) fn extract_frames(
             // Size of last frame is not provided so we read to the end of the block.
             let size = block.len() - reader.pos() as usize;
             let data = reader.read_boxed_slice_exact(size)?;
+            let data = restore_header(track, data);
             frames.push_back(Frame { track_num, pts, data, dur: dur_it.next() });
         }
         Lacing::FixedSize => {
@@ -215,6 +229,7 @@ pub(crate) fn extract_frames(
             let frame_size = total_size / num_frames;
             for _ in 0..num_frames {
                 let data = reader.read_boxed_slice_exact(frame_size)?;
+                let data = restore_header(track, data);
                 let dur = dur_it.next();
 
                 frames.push_back(Frame { track_num, pts, data, dur });

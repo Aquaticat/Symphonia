@@ -27,7 +27,7 @@ use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
     AttachmentsElement, BlockGroupElement, ChaptersElement, CuesElement, EbmlHeaderElement,
     InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement, SegmentTicks,
-    SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
+    SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement, content_encoding_prefix,
 };
 
 const MKV_FORMAT_INFO: FormatInfo =
@@ -44,6 +44,8 @@ pub struct TrackState {
     pub(crate) track_time_base: TimeBase,
     /// The track's timestamp scale.
     pub(crate) track_timestamp_scale: f64,
+    /// The bytes stripped from the start of every frame by header stripping.
+    pub(crate) frame_prefix: Box<[u8]>,
 }
 
 /// Matroska (MKV) and WebM demultiplexer.
@@ -295,6 +297,7 @@ impl<'s> MkvReader<'s> {
                 codec_delay: track.codec_delay,
                 track_time_base,
                 track_timestamp_scale: track.track_timestamp_scale,
+                frame_prefix: content_encoding_prefix(&track.content_encodings, 1),
             };
 
             // Create the track.
