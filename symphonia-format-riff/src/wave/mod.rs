@@ -413,7 +413,7 @@ mod tests {
         let mut reader = WavReader::try_new(mss, FormatOptions::default()).unwrap();
 
         match &reader.tracks()[0].codec_params {
-            symphonia_core::codecs::CodecParameters::Audio(audio) => {
+            Some(symphonia_core::codecs::CodecParameters::Audio(audio)) => {
                 assert_eq!(audio.frames_per_block, Some(9));
             }
             _ => panic!("expected audio codec parameters"),
