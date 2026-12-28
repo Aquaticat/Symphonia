@@ -1238,8 +1238,11 @@ impl EbmlElement<MkvSchema> for CuesElement {
         while let Some(child) = it.next_header()? {
             match child.element_type() {
                 MkvElement::CuePoint => {
-                    // Mandatory element.
-                    points.push(it.read_master_element()?);
+                    // Mandatory element. Skip an incomplete cue point.
+                    let point = it.read_master_element::<CuePointElement>()?;
+                    if point.time.is_some() {
+                        points.push(point);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -1256,7 +1259,7 @@ impl EbmlElement<MkvSchema> for CuesElement {
 #[derive(Debug)]
 pub(crate) struct CuePointElement {
     /// Time in segment ticks.
-    pub(crate) time: SegmentTicks,
+    pub(crate) time: Option<SegmentTicks>,
     pub(crate) positions: CueTrackPositionsElement,
 }
 
@@ -1284,8 +1287,12 @@ impl EbmlElement<MkvSchema> for CuePointElement {
             }
         }
 
+        if time.is_none() {
+            log::warn!("missing time in cue, skipping cue point");
+        }
+
         Ok(Self {
-            time: time.ok_or(EbmlError::ElementError("mkv: missing time in cue"))?,
+            time,
             positions: positions.ok_or(EbmlError::ElementError("mkv: missing positions in cue"))?,
         })
     }

@@ -646,3 +646,15 @@ fn mkv_seek_without_position_opens_and_sounds() {
     let file = build_with_extra(sound_layout(Cues::None), &seek_head).bytes;
     opens_and_sounds(&file);
 }
+
+fn cue_seek_lands(bytes: &[u8]) {
+    opens_and_sounds(bytes);
+    seek_and_check(bytes, 1500);
+}
+
+#[test]
+fn mkv_cue_without_time_opens_and_seeks() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xb3]);
+    cue_seek_lands(&file);
+}

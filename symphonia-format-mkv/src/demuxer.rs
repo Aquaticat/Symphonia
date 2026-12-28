@@ -503,51 +503,55 @@ impl<'s> MkvReader<'s> {
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
-                if cue_point.time > ts {
+                let Some(time) = cue_point.time else {
+                    continue;
+                };
+                if time > ts {
                     break;
                 }
-                target_cue_point = Some(cue_point);
+                target_cue_point = Some((
+                    time,
+                    cue_point.positions.track,
+                    cue_point.positions.cluster_pos,
+                    cue_point.positions.cluster_rel_pos,
+                ));
             }
 
-            let target_cue_point =
-                target_cue_point.ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+            if let Some((timestamp, track, cluster_pos, cluster_rel_pos)) = target_cue_point {
+                log::debug!(
+                    "found cue point: track_id={}, ts={}, seg_pos={}",
+                    track.get(),
+                    timestamp,
+                    cluster_pos
+                );
 
-            log::debug!(
-                "found cue point: track_id={}, ts={}, seg_pos={}",
-                target_cue_point.positions.track.get(),
-                target_cue_point.time,
-                target_cue_point.positions.cluster_pos
-            );
+                // Ascend back to the segment element.
+                self.iter.pop_elements_upto(MkvElement::Segment)?;
 
-            // Ascend back to the segment element.
-            self.iter.pop_elements_upto(MkvElement::Segment)?;
+                // Seek to the specific cluster element.
+                self.iter.seek_to_child(cluster_pos)?;
 
-            // Seek to the specific cluster element.
-            self.iter.seek_to_child(target_cue_point.positions.cluster_pos)?;
+                // Resume iteration.
+                let cluster = match self.iter.next_header()? {
+                    // The seeked element is a cluster.
+                    Some(header) if header.element_type() == MkvElement::Cluster => header,
+                    // The seeked element is not a cluster or there were no more elements at the
+                    // cue position. The cue point was malformed.
+                    _ => return seek_error(SeekErrorKind::Unseekable),
+                };
 
-            // Resume iteration.
-            let cluster = match self.iter.next_header()? {
-                // The seeked element is a cluster.
-                Some(header) if header.element_type() == MkvElement::Cluster => header,
-                // The seeked element is not a cluster or there were no more elements at the cue
-                // position. The cue point was malformed.
-                _ => return seek_error(SeekErrorKind::Unseekable),
-            };
+                // Update the current cluster metadata.
+                self.current_cluster =
+                    Some(ClusterState { timestamp: Some(timestamp), start: cluster.pos() });
 
-            // CueTime is already in segment ticks, like the cluster timestamp.
-            let timestamp = target_cue_point.time;
+                // Descend into the cluster element.
+                self.iter.push_element()?;
 
-            // Update the current cluster metadata.
-            self.current_cluster =
-                Some(ClusterState { timestamp: Some(timestamp), start: cluster.pos() });
-
-            // Descend into the cluster element.
-            self.iter.push_element()?;
-
-            // If a cluster relative position is available, seek to the exact simple block or
-            // block group element.
-            if let Some(cluster_rel_pos) = target_cue_point.positions.cluster_rel_pos {
-                self.iter.seek_to_child(cluster_rel_pos)?;
+                // If a cluster relative position is available, seek to the exact simple block or
+                // block group element.
+                if let Some(cluster_rel_pos) = cluster_rel_pos {
+                    self.iter.seek_to_child(cluster_rel_pos)?;
+                }
             }
         }
 
