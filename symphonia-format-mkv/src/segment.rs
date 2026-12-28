@@ -403,6 +403,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut track_timestamp_scale = None;
         let mut seek_pre_roll = None;
         let mut flags = Default::default();
+        let mut is_default = true;
 
         while let Some(child) = it.next_header()? {
             match child.element_type() {
@@ -485,9 +486,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 }
                 MkvElement::FlagDefault => {
                     // Mandatory element. Schema-defined default is 1 (set).
-                    if it.read_u64_default(1)? == 1 {
-                        flags |= TrackFlags::DEFAULT;
-                    }
+                    is_default = it.read_u64_default(1)? == 1;
                 }
                 MkvElement::FlagForced => {
                     // Mandatory element. Schema-defined default is 0 (unset).
@@ -537,6 +536,10 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let codec_delay = codec_delay.unwrap_or(MatroskaTicks(0));
         let track_timestamp_scale = track_timestamp_scale.unwrap_or(1.0);
         let seek_pre_roll = seek_pre_roll.unwrap_or(MatroskaTicks(0));
+
+        if is_default {
+            flags |= TrackFlags::DEFAULT;
+        }
 
         Ok(Self {
             number: number.ok_or(EbmlError::ElementError("mkv: missing track number"))?,
@@ -1197,17 +1200,21 @@ impl EbmlElement<MkvSchema> for InfoElement {
         // Populate missing or empty mandatory elements with defaults.
         let timestamp_scale =
             timestamp_scale.unwrap_or(NonZeroU64::new(1_000_000).expect("1_000_000 is non-zero"));
+        let muxing_app = muxing_app.unwrap_or_else(|| {
+            log::warn!("missing info muxing app, using an empty name");
+            String::new()
+        });
+        let writing_app = writing_app.unwrap_or_else(|| {
+            log::warn!("missing info writing app, using an empty name");
+            String::new()
+        });
 
         Ok(Self {
             timestamp_scale,
             duration,
             title: title.map(|it| it.into_boxed_str()),
-            muxing_app: muxing_app
-                .ok_or(EbmlError::ElementError("mkv: missing info muxing app"))?
-                .into_boxed_str(),
-            writing_app: writing_app
-                .ok_or(EbmlError::ElementError("mkv: missing info writing app"))?
-                .into_boxed_str(),
+            muxing_app: muxing_app.into_boxed_str(),
+            writing_app: writing_app.into_boxed_str(),
         })
     }
 }
@@ -1970,7 +1977,7 @@ impl ChaptersElement {
 
 #[derive(Debug)]
 pub(crate) struct EditionEntryElement {
-    pub(crate) uid: NonZeroU64,
+    pub(crate) uid: Option<NonZeroU64>,
     pub(crate) is_hidden: bool,
     pub(crate) is_default: bool,
     #[allow(dead_code)]
@@ -1993,7 +2000,7 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
         while let Some(header) = it.next_header()? {
             match header.element_type() {
                 MkvElement::EditionUid => {
-                    // Mandatory element. Must not be 0.
+                    // Non-mandatory element. Must not be 0.
                     let val = NonZeroU64::new(it.read_u64_no_default()?)
                         .ok_or(EbmlError::ElementError("mkv: invalid (0) edition uid"))?;
 
@@ -2022,7 +2029,7 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
         }
 
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing edition uid"))?,
+            uid,
             is_hidden,
             is_default,
             is_ordered,
@@ -2034,16 +2041,19 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
 
 impl EditionEntryElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
-        // Append edition UID.
-        target_tags.insert(TargetUid::Edition(self.uid.get()), Default::default());
+        // Append edition UID, if present.
+        if let Some(uid) = self.uid {
+            target_tags.insert(TargetUid::Edition(uid.get()), Default::default());
+        }
         // Append chapter UIDs.
         self.chapters.iter().for_each(|chapter| chapter.get_target_uids(target_tags));
     }
 
     pub(crate) fn into_chapter_group(self, target_tags: &mut TargetTagsMap) -> ChapterGroup {
         // Take the vector of tags associated with this edition, if any.
-        let mut tags = target_tags
-            .remove(&TargetUid::Edition(self.uid.get()))
+        let mut tags = self
+            .uid
+            .and_then(|uid| target_tags.remove(&TargetUid::Edition(uid.get())))
             .unwrap_or_else(|| Vec::with_capacity(self.display.len()));
 
         // Edition title tags.

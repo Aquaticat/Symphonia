@@ -4,6 +4,11 @@ on:
   push: {}
   workflow_dispatch: {}
 
+# Only the newest commit of a branch is worth a run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: Check ${{ matrix.os }}
