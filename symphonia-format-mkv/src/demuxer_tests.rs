@@ -195,6 +195,11 @@ fn build_full(layout: Layout, extra: &[u8], second_offset: Option<i16>) -> Inven
     build_full_style(layout, extra, second_offset, false)
 }
 
+/// Builds an invented Matroska file with a second track whose frames have `second_scale` times the bytes.
+fn build_two_tracks_large(layout: Layout, offset: i16, second_scale: usize) -> InventedFile {
+    build_full_scaled(layout, &[], Some(offset), false, second_scale)
+}
+
 /// Builds an invented Matroska file with extra elements, an optional second track, and a block style.
 fn build_full_style(
     layout: Layout,
@@ -202,8 +207,20 @@ fn build_full_style(
     second_offset: Option<i16>,
     groups: bool,
 ) -> InventedFile {
+    build_full_scaled(layout, extra, second_offset, groups, 1)
+}
+
+/// Builds an invented Matroska file with a possibly larger frame on the second track.
+fn build_full_scaled(
+    layout: Layout,
+    extra: &[u8],
+    second_offset: Option<i16>,
+    groups: bool,
+    second_scale: usize,
+) -> InventedFile {
     let frame_bytes: Vec<u8> =
         vec![0_u8; (layout.rate as usize / 100) * usize::from(layout.channels) * 2];
+    let second_frame_bytes: Vec<u8> = vec![0_u8; frame_bytes.len() * second_scale];
     let blocks_per_cluster = 100 / layout.laces;
     let mut header = ebml(&[0x1A, 0x45, 0xDF, 0xA3], &{
         let mut body = ebml_uint(&[0x42, 0x86], 1);
@@ -258,7 +275,7 @@ fn build_full_style(
                     2,
                     relative + offset,
                     layout.laces,
-                    &frame_bytes,
+                    &second_frame_bytes,
                 ));
             }
         }
@@ -744,6 +761,35 @@ fn a_second_track_further_on_does_not_cloud_the_decision() {
         "read {read} bytes for a {}-byte cluster",
         invented.cluster_bytes
     );
+}
+
+#[test]
+fn a_seek_near_the_end_holds_only_frames_between_sound_frames() {
+    let layout = Layout {
+        clusters: 32,
+        cues: Cues::None,
+        laces: 1,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let frames_in_two_clusters = 2 * 2 * 100;
+    for with_default_duration in [false, true] {
+        let mut file = build_two_tracks_large(layout, 500, 32).bytes;
+        if !with_default_duration {
+            file = without_default_duration(file);
+        }
+        let mut reader = open_bytes(&file);
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(31_495), track_id: 1 })
+            .expect("the seek lands");
+        assert_eq!(landed.actual_ts.get(), 31_490);
+        let held = reader.held_frames_peak();
+        assert!(
+            held < frames_in_two_clusters,
+            "held {held} frames with default duration {with_default_duration}, for {frames_in_two_clusters} in two clusters"
+        );
+    }
 }
 
 fn vint_len(first: u8) -> usize {

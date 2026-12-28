@@ -123,6 +123,8 @@ pub struct MkvReader<'s> {
     start_cluster: Option<ClusterState>,
     /// Whether the Segment element has an unknown size.
     unknown_size_segment: bool,
+    #[cfg(test)]
+    frames_held_peak: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -131,6 +133,13 @@ struct FrameSpan {
     start: SignedTrackTicks,
     /// The frame's end timestamp, unless it overflows.
     end: Option<SignedTrackTicks>,
+}
+
+enum HeldFrame {
+    /// A frame still in the old queue, at `index` in it.
+    Old(usize, Timestamp),
+    /// A frame taken from the new queue and held aside.
+    New(Frame, Timestamp),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -473,7 +482,22 @@ impl<'s> MkvReader<'s> {
             start_state,
             start_cluster,
             unknown_size_segment,
+            #[cfg(test)]
+            frames_held_peak: 0,
         })
+    }
+
+    #[cfg(test)]
+    fn note_held_frames(&mut self, held: usize) {
+        let total = self.frames.len() + held;
+        if total > self.frames_held_peak {
+            self.frames_held_peak = total;
+        }
+    }
+
+    #[cfg(test)]
+    fn held_frames_peak(&self) -> usize {
+        self.frames_held_peak
     }
 
     fn place_lies_after_end(&self, track_id: u32, ts: Timestamp) -> bool {
@@ -498,32 +522,18 @@ impl<'s> MkvReader<'s> {
         segment_ts.get() > duration.get()
     }
 
-    fn land_on_frame(&mut self, old_frames: &mut VecDeque<Frame>, is_old: bool, index: usize) {
-        if is_old {
-            old_frames.drain(..index);
-            old_frames.append(&mut self.frames);
-            std::mem::swap(&mut self.frames, old_frames);
-        }
-        else {
-            old_frames.clear();
-            self.frames.drain(..index);
-        }
+    fn land_on_old_frame(&mut self, old_frames: &mut VecDeque<Frame>, index: usize) {
+        old_frames.drain(..index);
+        old_frames.append(&mut self.frames);
+        std::mem::swap(&mut self.frames, old_frames);
     }
 
-    fn land_on_candidate(&mut self, old_frames: &mut VecDeque<Frame>, is_old: bool, index: usize) {
-        if is_old {
-            let candidate = old_frames.remove(index).expect("the candidate frame is queued");
-            old_frames.drain(..index);
-            old_frames.push_front(candidate);
-            old_frames.append(&mut self.frames);
-            std::mem::swap(&mut self.frames, old_frames);
-        }
-        else {
-            old_frames.clear();
-            let candidate = self.frames.remove(index).expect("the candidate frame is queued");
-            self.frames.drain(..index);
-            self.frames.push_front(candidate);
-        }
+    fn land_on_old_candidate(&mut self, old_frames: &mut VecDeque<Frame>, index: usize) {
+        let candidate = old_frames.remove(index).expect("the candidate frame is queued");
+        old_frames.drain(..index);
+        old_frames.push_front(candidate);
+        old_frames.append(&mut self.frames);
+        std::mem::swap(&mut self.frames, old_frames);
     }
 
     fn seek_track_by_ts_forward(
@@ -534,72 +544,163 @@ impl<'s> MkvReader<'s> {
         use_old: bool,
     ) -> Result<SeekedTo> {
         let old_len = if use_old { old_frames.len() } else { 0 };
-        let mut old_pos = 0;
-        let mut new_pos = 0;
-        let mut candidate: Option<(bool, usize, Timestamp)> = None;
+        let mut old_pos = 0usize;
+        let mut new_pos = 0usize;
+        let mut candidate: Option<HeldFrame> = None;
+        #[cfg(test)]
+        self.note_held_frames(old_frames.len());
 
         loop {
-            let next = if old_pos < old_len {
-                let frame = &old_frames[old_pos];
-                let next = (true, old_pos, frame.track_num, frame.pts.into_ts(), frame.dur.get());
-                old_pos += 1;
-                Some(next)
-            }
-            else if new_pos < self.frames.len() {
-                let frame = &self.frames[new_pos];
-                let next = (false, new_pos, frame.track_num, frame.pts.into_ts(), frame.dur.get());
-                new_pos += 1;
-                Some(next)
-            }
-            else {
-                None
-            };
-
-            let Some((is_old, index, frame_track, frame_pts, frame_dur)) = next
-            else {
-                if !self.next_element()? {
-                    if let Some((cand_is_old, cand_index, cand_pts)) = candidate {
-                        if self.place_lies_after_end(track_id, ts) {
-                            return Err(Error::SeekError(SeekErrorKind::OutOfRange));
-                        }
-                        self.land_on_candidate(old_frames, cand_is_old, cand_index);
+            if let Some(_candidate) = &candidate {
+                if matches!(candidate, Some(HeldFrame::Old(..))) && old_pos < old_len {
+                    let frame = &old_frames[old_pos];
+                    let index = old_pos;
+                    let (frame_track, frame_pts) = (frame.track_num, frame.pts.into_ts());
+                    old_pos += 1;
+                    if frame_track != track_id {
+                        continue;
+                    }
+                    if frame_pts > ts {
+                        let Some(HeldFrame::Old(cand_index, cand_pts)) = candidate.take()
+                        else {
+                            unreachable!();
+                        };
+                        self.land_on_old_candidate(old_frames, cand_index);
                         return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
                     }
-                    return Err(Error::SeekError(SeekErrorKind::OutOfRange));
+                    old_pos = index;
+                    candidate = None;
+                    continue;
                 }
-                continue;
-            };
 
-            if frame_track != track_id {
+                if new_pos < self.frames.len() {
+                    let frame = &self.frames[new_pos];
+                    let index = new_pos;
+                    let (frame_track, frame_pts) = (frame.track_num, frame.pts.into_ts());
+                    new_pos += 1;
+                    if frame_track != track_id {
+                        continue;
+                    }
+                    if frame_pts > ts {
+                        match candidate.take().expect("a held frame") {
+                            HeldFrame::Old(cand_index, cand_pts) => {
+                                self.land_on_old_candidate(old_frames, cand_index);
+                                return Ok(SeekedTo {
+                                    track_id,
+                                    required_ts: ts,
+                                    actual_ts: cand_pts,
+                                });
+                            }
+                            HeldFrame::New(cand_frame, cand_pts) => {
+                                old_frames.clear();
+                                self.frames.push_front(cand_frame);
+                                return Ok(SeekedTo {
+                                    track_id,
+                                    required_ts: ts,
+                                    actual_ts: cand_pts,
+                                });
+                            }
+                        }
+                    }
+                    candidate = None;
+                    for _ in 0..index {
+                        self.frames.pop_front();
+                    }
+                    new_pos = 0;
+                    continue;
+                }
+
+                if !self.next_element()? {
+                    match candidate.take().expect("a held frame") {
+                        HeldFrame::Old(cand_index, cand_pts) => {
+                            if self.place_lies_after_end(track_id, ts) {
+                                return Err(Error::SeekError(SeekErrorKind::OutOfRange));
+                            }
+                            self.land_on_old_candidate(old_frames, cand_index);
+                            return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
+                        }
+                        HeldFrame::New(cand_frame, cand_pts) => {
+                            if self.place_lies_after_end(track_id, ts) {
+                                return Err(Error::SeekError(SeekErrorKind::OutOfRange));
+                            }
+                            old_frames.clear();
+                            self.frames.push_front(cand_frame);
+                            return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
+                        }
+                    }
+                }
+                #[cfg(test)]
+                {
+                    let extra = usize::from(matches!(candidate, Some(HeldFrame::New(..))));
+                    self.note_held_frames(old_frames.len() + extra);
+                }
                 continue;
             }
 
-            if let Some((cand_is_old, cand_index, cand_pts)) = candidate {
-                if frame_pts > ts {
-                    self.land_on_candidate(old_frames, cand_is_old, cand_index);
-                    return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
+            if old_pos < old_len {
+                let frame = &old_frames[old_pos];
+                let index = old_pos;
+                let (frame_track, frame_pts, frame_dur) =
+                    (frame.track_num, frame.pts.into_ts(), frame.dur.get());
+                old_pos += 1;
+                if frame_track != track_id {
+                    continue;
                 }
-                candidate = None;
-            }
-
-            if frame_dur == 0 {
-                if frame_pts <= ts {
-                    candidate = Some((is_old, index, frame_pts));
+                if frame_dur == 0 {
+                    if frame_pts <= ts {
+                        candidate = Some(HeldFrame::Old(index, frame_pts));
+                    }
+                    else {
+                        self.land_on_old_frame(old_frames, index);
+                        return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+                    }
+                    continue;
                 }
-                else {
-                    self.land_on_frame(old_frames, is_old, index);
+                let next = frame_pts
+                    .checked_add(Duration::new(frame_dur))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+                if next >= ts {
+                    self.land_on_old_frame(old_frames, index);
                     return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
                 }
                 continue;
             }
 
-            let next_frame_pts = frame_pts
-                .checked_add(Duration::new(frame_dur))
-                .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
-            if next_frame_pts >= ts {
-                self.land_on_frame(old_frames, is_old, index);
-                return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+            if let Some(frame) = self.frames.front() {
+                let (frame_track, frame_pts, frame_dur) =
+                    (frame.track_num, frame.pts.into_ts(), frame.dur.get());
+                if frame_track != track_id {
+                    self.frames.pop_front();
+                    continue;
+                }
+                if frame_dur == 0 {
+                    if frame_pts <= ts {
+                        let frame = self.frames.pop_front().expect("a front frame");
+                        candidate = Some(HeldFrame::New(frame, frame_pts));
+                        new_pos = 0;
+                    }
+                    else {
+                        old_frames.clear();
+                        return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+                    }
+                    continue;
+                }
+                let next = frame_pts
+                    .checked_add(Duration::new(frame_dur))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+                if next >= ts {
+                    old_frames.clear();
+                    return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+                }
+                self.frames.pop_front();
+                continue;
             }
+
+            if !self.next_element()? {
+                return Err(Error::SeekError(SeekErrorKind::OutOfRange));
+            }
+            #[cfg(test)]
+            self.note_held_frames(old_frames.len());
         }
     }
 
