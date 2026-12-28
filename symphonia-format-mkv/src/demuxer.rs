@@ -27,7 +27,8 @@ use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
     AttachmentsElement, BlockGroupElement, ChaptersElement, CuesElement, EbmlHeaderElement,
     InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement, SegmentTicks,
-    SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement, content_encoding_prefix,
+    ContentEncodingElement, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
+    content_encoding_prefix,
 };
 
 const MKV_FORMAT_INFO: FormatInfo =
@@ -46,6 +47,32 @@ pub struct TrackState {
     pub(crate) track_timestamp_scale: f64,
     /// The bytes stripped from the start of every frame by header stripping.
     pub(crate) frame_prefix: Box<[u8]>,
+}
+
+fn validate_content_encodings(encodings: &[ContentEncodingElement]) -> Result<()> {
+    for encoding in encodings {
+        if encoding.encoding_type != 0 {
+            return unsupported_error("mkv: encrypted content encoding is not supported");
+        }
+
+        let Some(compression) = &encoding.compression else {
+            return unsupported_error("mkv: content encoding without compression is not supported");
+        };
+
+        match compression.algo {
+            0 => return unsupported_error("mkv: zlib content encoding is not supported"),
+            1 => return unsupported_error("mkv: bzlib content encoding is not supported"),
+            2 => return unsupported_error("mkv: lzo1x content encoding is not supported"),
+            3 => {
+                if encoding.scope & !0x3 != 0 {
+                    return unsupported_error("mkv: content encoding scope is not supported");
+                }
+            }
+            _ => return unsupported_error("mkv: unsupported content compression algorithm"),
+        }
+    }
+
+    Ok(())
 }
 
 /// Matroska (MKV) and WebM demultiplexer.
@@ -283,6 +310,8 @@ impl<'s> MkvReader<'s> {
         let mut track_states = HashMap::new();
 
         for track in segment_tracks.tracks {
+            validate_content_encodings(&track.content_encodings)?;
+
             // The track's timebase is scaled by the track timestamp scale.
             let track_time_base = time_base
                 .scale(track.track_timestamp_scale)
