@@ -773,10 +773,10 @@ mod tests {
         file
     }
 
-    fn file_with_junk_after_unknown_size_segment() -> Vec<u8> {
+    fn file_with_junk_after_unknown_size_segment(junk: &[u8]) -> Vec<u8> {
         let mut file = ebml_header();
         file.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]);
-        file.extend_from_slice(&vec![0x0a; 134]);
+        file.extend_from_slice(junk);
         file.extend_from_slice(&info_with_apps());
         file.extend_from_slice(&tracks(None));
         file.extend_from_slice(&element(&[0x1f, 0x43, 0xb6, 0x75], &[]));
@@ -810,7 +810,14 @@ mod tests {
 
     #[test]
     fn mkv_with_junk_after_unknown_size_segment_opens() {
-        let reader = read_mkv(file_with_junk_after_unknown_size_segment()).unwrap();
+        let reader = read_mkv(file_with_junk_after_unknown_size_segment(&[0x0a; 134])).unwrap();
+        assert_eq!(reader.tracks().len(), 1);
+    }
+
+    #[test]
+    fn mkv_global_elements_in_junk_do_not_hide_tracks() {
+        let junk = [0x0a, 0xec, 0x40, 0x64, 0xbf, 0x40, 0x64];
+        let reader = read_mkv(file_with_junk_after_unknown_size_segment(&junk)).unwrap();
         assert_eq!(reader.tracks().len(), 1);
     }
 

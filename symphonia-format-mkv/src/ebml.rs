@@ -637,7 +637,11 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
                     let fits_parent = parent_end
                         .map(|parent_end| header.end().is_none_or(|end| end <= parent_end))
                         .unwrap_or(true);
-                    if fits_parent && header.is_valid(parent_id) == Some(true) {
+                    let belongs_to_parent = header
+                        .element_info
+                        .is_some_and(|info| !info.is_global() && info.parent_id() == parent_id);
+                    if fits_parent && belongs_to_parent && header.is_valid(parent_id) == Some(true)
+                    {
                         self.current = Some(header);
                         return Ok(self.current.as_ref());
                     }
