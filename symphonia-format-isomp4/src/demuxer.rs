@@ -828,7 +828,7 @@ mod tests {
         push_u16(&mut tkhd, 0);
         push_u16(&mut tkhd, 0);
         push_u16(&mut tkhd, 0x0100);
-        tkhd.extend_from_slice(&[0; 2]);
+        tkhd.extend_from_slice(&[0; 4]);
 
         let mut mdhd = Vec::new();
         push_u32(&mut mdhd, 0);
