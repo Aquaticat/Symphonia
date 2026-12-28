@@ -114,18 +114,6 @@ impl MatroskaTicks {
         self.0
     }
 
-    /// Convert `self` into Segment ticks using the segment timebase.
-    ///
-    /// The Segment timebase is the media timebase.
-    #[inline]
-    pub fn into_segment_ticks(self, segment_time_base: TimeBase) -> SegmentTicks {
-        // The timebase may have been reduced so it is not possible to assume a 1_000_000_000
-        // denominator.
-        let factor = (1_000_000_000 * u64::from(segment_time_base.numer.get()))
-            / u64::from(segment_time_base.denom.get());
-        SegmentTicks(self.0 / factor)
-    }
-
     /// Convert `self` into Track ticks using the track timebase.
     #[inline]
     pub fn into_track_ticks(self, track_time_base: TimeBase) -> TrackTicks {
@@ -319,13 +307,20 @@ impl SignedTrackTicks {
         self.0.checked_sub_unsigned(other.0).map(SignedTrackTicks)
     }
 
-    /// Try to convert Segment ticks to Matroska ticks using the track timebase.
+    /// Try to convert Track ticks into Segment ticks using the track and segment timebases.
     #[inline]
-    pub fn try_into_matroska_ticks(self, track_time_base: TimeBase) -> Option<MatroskaTicks> {
-        if self.0.is_negative() {
-            return None;
-        }
-        (self.0 as u64).checked_mul(u64::from(track_time_base.numer.get())).map(MatroskaTicks)
+    pub fn try_into_segment_ticks(
+        self,
+        track_time_base: TimeBase,
+        segment_time_base: TimeBase,
+    ) -> Option<SegmentTicks> {
+        let ticks = u64::try_from(self.0).ok()?;
+        let value = u128::from(ticks)
+            * u128::from(track_time_base.numer.get())
+            * u128::from(segment_time_base.denom.get());
+        let divisor =
+            u128::from(track_time_base.denom.get()) * u128::from(segment_time_base.numer.get());
+        u64::try_from(value / divisor).ok().map(SegmentTicks)
     }
 }
 
@@ -1078,7 +1073,7 @@ impl EbmlElement<MkvSchema> for CuesElement {
 #[derive(Debug)]
 pub(crate) struct CuePointElement {
     /// Time in segment ticks.
-    pub(crate) time: MatroskaTicks,
+    pub(crate) time: SegmentTicks,
     pub(crate) positions: CueTrackPositionsElement,
 }
 
@@ -1093,7 +1088,7 @@ impl EbmlElement<MkvSchema> for CuePointElement {
             match child.element_type() {
                 MkvElement::CueTime => {
                     // Mandatory element. No schema-defined default.
-                    time = Some(MatroskaTicks(it.read_u64_no_default()?));
+                    time = Some(SegmentTicks(it.read_u64_no_default()?));
                 }
                 MkvElement::CueTrackPositions => {
                     // Mandatory element.

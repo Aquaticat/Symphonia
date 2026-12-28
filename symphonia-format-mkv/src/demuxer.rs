@@ -21,7 +21,9 @@ use symphonia_core::units::TimeBase;
 use log::{info, warn};
 
 use crate::codecs::make_track_codec_params;
-use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml};
+use crate::ebml::{
+    EbmlElementInfo, EbmlError, EbmlIterator, EbmlIteratorState, EbmlSchema, ReadEbml,
+};
 use crate::lacing::{Frame, extract_frames};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
@@ -61,6 +63,9 @@ pub struct MkvReader<'s> {
     cues: Option<CuesElement>,
     current_cluster: Option<ClusterState>,
     frames: VecDeque<Frame>,
+    /// Iterator state and cluster state at the start of the first cluster.
+    start_state: EbmlIteratorState<MkvSchema>,
+    start_cluster: Option<ClusterState>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -233,6 +238,10 @@ impl<'s> MkvReader<'s> {
         // Descend into the cluster.
         it.push_element()?;
 
+        // Remember where the first cluster starts so a seek can return here after the end.
+        let start_state = it.save_state();
+        let start_cluster = current_cluster;
+
         let info = info.ok_or(Error::DecodeError("mkv: missing Info element"))?;
 
         // Create a hashmap of all per-target tags (edition, chapter, & attachment tags).
@@ -339,6 +348,8 @@ impl<'s> MkvReader<'s> {
             cues,
             current_cluster,
             frames: VecDeque::new(),
+            start_state,
+            start_cluster,
         })
     }
 
@@ -375,15 +386,24 @@ impl<'s> MkvReader<'s> {
         tb: TimeBase,
         ts: Timestamp,
     ) -> Result<SeekedTo> {
-        // Save the iterator and cluster states to restore in-case of and error.
+        // Once the end was reached the iterator has left the Segment hierarchy. Seek from the
+        // first cluster again.
+        if self.iter.parent().is_none() {
+            self.iter.restore_state(&self.start_state)?;
+            self.current_cluster = self.start_cluster;
+        }
+
+        // Save the iterator, cluster, and queued frame states to restore in-case of an error.
         let iter_state = self.iter.save_state();
         let cluster_state = self.current_cluster;
+        let frames = std::mem::take(&mut self.frames);
 
         match self.seek_track_by_ts(id, tb, ts) {
             Err(err) => {
-                // Restore saved iterator and cluster states.
-                self.iter.restore_state(iter_state)?;
+                // Restore saved iterator, cluster, and queued frame states.
+                self.iter.restore_state(&iter_state)?;
                 self.current_cluster = cluster_state;
+                self.frames = frames;
                 Err(err)
             }
             value => value,
@@ -397,12 +417,14 @@ impl<'s> MkvReader<'s> {
         if let Some(cues) = &self.cues {
             let mut target_cue_point = None;
 
-            // Cue points store timestamps in Matroska ticks while the timestamp being seeked to is
-            // in signed Track ticks. Convert to unsigned Matroska ticks for iterating the cue
-            // points. If the timestamp is negative, then this is an error because cue points only
-            // contain unsigned Matroska ticks.
+            // Cue points store timestamps in segment ticks while the timestamp being seeked to
+            // is in signed Track ticks. Convert to segment ticks for iterating the cue points.
+            // If the timestamp is negative, then this is an error because cue points only
+            // contain unsigned ticks.
+            let segment_time_base =
+                self.media_info.time_base.expect("media info time base always populated");
             let ts = SignedTrackTicks::from(ts)
-                .try_into_matroska_ticks(tb)
+                .try_into_segment_ticks(tb, segment_time_base)
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
@@ -437,11 +459,8 @@ impl<'s> MkvReader<'s> {
                 _ => return seek_error(SeekErrorKind::Unseekable),
             };
 
-            // Convert the cue point's timestamp (Matroska ticks) into Segment ticks for the cluster
-            // state.
-            let timestamp = target_cue_point.time.into_segment_ticks(
-                self.media_info.time_base.expect("media info time base always populated"),
-            );
+            // CueTime is already in segment ticks, like the cluster timestamp.
+            let timestamp = target_cue_point.time;
 
             // Update the current cluster metadata.
             self.current_cluster =
@@ -697,6 +716,10 @@ impl From<EbmlError> for Error {
         Error::DecodeError(msg)
     }
 }
+
+#[cfg(test)]
+#[path = "demuxer_tests.rs"]
+mod seek_tests;
 
 #[cfg(test)]
 mod tests {
