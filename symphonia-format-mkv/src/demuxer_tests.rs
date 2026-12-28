@@ -706,3 +706,15 @@ fn mkv_attachment_without_uid_opens_and_sounds() {
     assert_eq!(reader.attachments().len(), 1);
     opens_and_sounds(&file);
 }
+
+#[test]
+fn mkv_attachment_without_name_opens_and_sounds() {
+    let mut body = ebml_uint(&[0x46, 0xae], 3);
+    body.extend(ebml_string(&[0x46, 0x60], "text/plain"));
+    body.extend(ebml(&[0x46, 0x5c], b"invented attachment"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert!(reader.attachments().is_empty());
+    opens_and_sounds(&file);
+}

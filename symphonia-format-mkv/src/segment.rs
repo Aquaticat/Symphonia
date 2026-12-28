@@ -1840,7 +1840,7 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
 #[derive(Debug)]
 pub(crate) struct AttachedFileElement {
     pub(crate) uid: Option<NonZeroU64>,
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) desc: Option<String>,
     pub(crate) media_type: String,
     pub(crate) data: Box<[u8]>,
@@ -1891,10 +1891,13 @@ impl EbmlElement<MkvSchema> for AttachedFileElement {
         if uid.is_none() {
             log::warn!("missing attached file uid, keeping attachment without a uid");
         }
+        if name.is_none() {
+            log::warn!("missing attached file name, leaving out attachment");
+        }
 
         Ok(Self {
             uid,
-            name: name.ok_or(EbmlError::ElementError("mkv: missing attached file name"))?,
+            name,
             desc,
             media_type: media_type
                 .ok_or(EbmlError::ElementError("mkv: missing attached file media-type"))?,
@@ -1917,7 +1920,10 @@ impl EbmlElement<MkvSchema> for AttachmentsElement {
         while let Some(header) = it.next_header()? {
             match header.element_type() {
                 MkvElement::AttachedFile => {
-                    attached_files.push(it.read_master_element::<AttachedFileElement>()?);
+                    let file = it.read_master_element::<AttachedFileElement>()?;
+                    if file.name.is_some() {
+                        attached_files.push(file);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -1945,7 +1951,7 @@ impl AttachmentsElement {
             .into_iter()
             .map(|file| {
                 Attachment::File(FileAttachment {
-                    name: file.name,
+                    name: file.name.unwrap_or_default(),
                     description: file.desc,
                     media_type: Some(file.media_type),
                     data: file.data,
