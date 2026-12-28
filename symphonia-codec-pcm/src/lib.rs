@@ -214,10 +214,12 @@ pub struct PcmDecoder {
     /// The number of bytes per coded frame.
     bytes_per_coded_frame: usize,
     buf: GenericAudioBuffer,
+    /// Whether gapless trimming is enabled.
+    gapless: bool,
 }
 
 impl PcmDecoder {
-    pub fn try_new(params: &AudioCodecParameters, _opts: &AudioDecoderOptions) -> Result<Self> {
+    pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
         // This decoder only supports certain PCM codecs.
         if !is_supported_pcm_codec(params.codec) {
             return unsupported_error("pcm: invalid codec");
@@ -312,7 +314,13 @@ impl PcmDecoder {
         // Create an audio buffer of the correct sample format.
         let buf = GenericAudioBuffer::new(sample_format, spec, capacity);
 
-        Ok(PcmDecoder { params: params.clone(), shift, bytes_per_coded_frame, buf })
+        Ok(PcmDecoder {
+            params: params.clone(),
+            shift,
+            bytes_per_coded_frame,
+            buf,
+            gapless: opts.gapless,
+        })
     }
 
     fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
@@ -406,6 +414,13 @@ impl PcmDecoder {
             // CODEC_ID_PCM_F64BE_PLANAR =>
             _ => unsupported_error("pcm: codec is unsupported"),
         };
+
+        // Trim gaps.
+        if self.gapless {
+            let trim_start = usize::try_from(packet.trim_start.get()).unwrap_or(usize::MAX);
+            let trim_end = usize::try_from(packet.trim_end.get()).unwrap_or(usize::MAX);
+            self.buf.trim(trim_start, trim_end);
+        }
 
         Ok(())
     }
@@ -636,5 +651,37 @@ impl RegisterableAudioDecoder for PcmDecoder {
             //     "PCM 64-bit Big-Endian Floating Point Planar"
             // ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PcmDecoder;
+    use symphonia_core::audio::{Channels, Position};
+    use symphonia_core::codecs::audio::well_known::CODEC_ID_PCM_S16LE;
+    use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+    use symphonia_core::packet::Packet;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    #[test]
+    fn pcm_gapless_trims_packet() {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_PCM_S16LE)
+            .with_sample_rate(44100)
+            .with_channels(Channels::Positioned(Position::FRONT_LEFT));
+
+        let data: Vec<u8> = [1i16, 2, 3, 4].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut packet = Packet::new(0, Timestamp::ZERO, Duration::new(4), data);
+        packet.trim_start = Duration::new(1);
+        packet.trim_end = Duration::new(1);
+
+        let mut decoder =
+            PcmDecoder::try_new(&params, &AudioDecoderOptions::default().gapless(false)).unwrap();
+        assert_eq!(decoder.decode(&packet).unwrap().frames(), 4);
+
+        let mut decoder =
+            PcmDecoder::try_new(&params, &AudioDecoderOptions::default().gapless(true)).unwrap();
+        assert_eq!(decoder.decode(&packet).unwrap().frames(), 2);
     }
 }

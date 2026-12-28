@@ -275,10 +275,12 @@ pub struct AlacDecoder {
     config: MagicCookie,
     /// Output buffer.
     buf: AudioBuffer<i32>,
+    /// Whether gapless trimming is enabled.
+    gapless: bool,
 }
 
 impl AlacDecoder {
-    pub fn try_new(params: &AudioCodecParameters, _opts: &AudioDecoderOptions) -> Result<Self> {
+    pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
         // Verify codec ID.
         if params.codec != CODEC_ID_ALAC {
             return unsupported_error("alac: invalid codec");
@@ -310,7 +312,13 @@ impl AlacDecoder {
         params.with_sample_rate(cookie.sample_rate);
         params.with_bits_per_sample(u32::from(cookie.bit_depth));
 
-        Ok(AlacDecoder { params, tail_bits: vec![0; max_tail_values], buf, config: cookie })
+        Ok(AlacDecoder {
+            params,
+            tail_bits: vec![0; max_tail_values],
+            buf,
+            config: cookie,
+            gapless: opts.gapless,
+        })
     }
 
     fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
@@ -413,6 +421,13 @@ impl AlacDecoder {
 
         if shift > 0 {
             self.buf.apply(|sample| sample << shift);
+        }
+
+        // Trim gaps.
+        if self.gapless {
+            let trim_start = usize::try_from(packet.trim_start.get()).unwrap_or(usize::MAX);
+            let trim_end = usize::try_from(packet.trim_end.get()).unwrap_or(usize::MAX);
+            self.buf.trim(trim_start, trim_end);
         }
 
         Ok(())
@@ -668,5 +683,84 @@ fn decorrelate_mid_side(out0: &mut [i32], out1: &mut [i32], weight: i32, shift: 
     for (s0, s1) in out0.iter_mut().zip(out1.iter_mut()) {
         *s0 = *s0 + *s1 - ((*s1 * weight) >> shift);
         *s1 = *s0 - *s1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AlacDecoder;
+    use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+    use symphonia_core::packet::Packet;
+    use symphonia_core::units::{Duration, Timestamp};
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { bytes: Vec::new(), bit: 0 }
+        }
+
+        fn write_bits(&mut self, value: u64, count: u32) {
+            for i in (0..count).rev() {
+                if self.bit == 0 {
+                    self.bytes.push(0);
+                }
+                let bit = ((value >> i) & 1) as u8;
+                *self.bytes.last_mut().expect("at least one byte") |= bit << (7 - self.bit);
+                self.bit = (self.bit + 1) % 8;
+            }
+        }
+
+        fn finish(self) -> Vec<u8> {
+            self.bytes
+        }
+    }
+
+    fn alac_cookie() -> Vec<u8> {
+        let mut cookie = Vec::new();
+        cookie.extend_from_slice(&4u32.to_be_bytes());
+        cookie.extend_from_slice(&[0, 16, 40, 10, 14, 1]);
+        cookie.extend_from_slice(&255u16.to_be_bytes());
+        cookie.extend_from_slice(&0u32.to_be_bytes());
+        cookie.extend_from_slice(&0u32.to_be_bytes());
+        cookie.extend_from_slice(&44100u32.to_be_bytes());
+        assert_eq!(cookie.len(), 24);
+        cookie
+    }
+
+    fn uncompressed_mono_packet() -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0, 3);
+        bw.write_bits(0, 4);
+        bw.write_bits(0, 12);
+        bw.write_bits(0, 1);
+        bw.write_bits(0, 2);
+        bw.write_bits(1, 1);
+        for sample in [1i16, 2, 3, 4] {
+            bw.write_bits(u64::from(sample as u16), 16);
+        }
+        bw.finish()
+    }
+
+    #[test]
+    fn alac_gapless_trims_packet() {
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(super::CODEC_ID_ALAC).with_extra_data(alac_cookie().into_boxed_slice());
+
+        let mut packet =
+            Packet::new(0, Timestamp::ZERO, Duration::new(4), uncompressed_mono_packet());
+        packet.trim_start = Duration::new(1);
+        packet.trim_end = Duration::new(1);
+
+        let mut decoder =
+            AlacDecoder::try_new(&params, &AudioDecoderOptions::default().gapless(false)).unwrap();
+        assert_eq!(decoder.decode(&packet).unwrap().frames(), 4);
+
+        let mut decoder =
+            AlacDecoder::try_new(&params, &AudioDecoderOptions::default().gapless(true)).unwrap();
+        assert_eq!(decoder.decode(&packet).unwrap().frames(), 2);
     }
 }

@@ -87,6 +87,7 @@ pub struct FlacDecoder {
     is_validating: bool,
     validator: Validator,
     buf: AudioBuffer<i32>,
+    gapless: bool,
 }
 
 impl FlacDecoder {
@@ -132,6 +133,7 @@ impl FlacDecoder {
             is_validating: options.verify,
             validator: Default::default(),
             buf,
+            gapless: options.gapless,
         })
     }
 
@@ -269,6 +271,13 @@ impl FlacDecoder {
         if bits_per_sample < 32 {
             let shift = 32 - bits_per_sample;
             self.buf.apply(|sample| sample << shift);
+        }
+
+        // Trim gaps.
+        if self.gapless {
+            let trim_start = usize::try_from(packet.trim_start.get()).unwrap_or(usize::MAX);
+            let trim_end = usize::try_from(packet.trim_end.get()).unwrap_or(usize::MAX);
+            self.buf.trim(trim_start, trim_end);
         }
 
         Ok(())
