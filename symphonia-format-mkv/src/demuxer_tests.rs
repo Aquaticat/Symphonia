@@ -310,14 +310,8 @@ fn cues_with_relative_positions_land_at_or_before_each_place() {
 fn cues_land_with_timestamp_scales_other_than_one_millisecond() {
     for timestamp_scale in [22_675, 20_833] {
         for cues in [Cues::WithRelative, Cues::WithoutRelative] {
-            let layout = Layout {
-                clusters: 6,
-                cues,
-                laces: 1,
-                rate: 1000,
-                channels: 1,
-                timestamp_scale,
-            };
+            let layout =
+                Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1, timestamp_scale };
             let file = build(layout).bytes;
             for place in [500, 2000, 1990, 5500] {
                 seek_and_check(&file, place);
@@ -495,9 +489,5 @@ fn a_refused_seek_keeps_queued_frames() {
         "a place after the end answered {refused:?}"
     );
     let after = reader.next_packet().expect("a packet").expect("a packet");
-    assert_eq!(
-        after.pts.get(),
-        expected.pts.get(),
-        "a queued frame was dropped by a refused seek"
-    );
+    assert_eq!(after.pts.get(), expected.pts.get(), "a queued frame was dropped by a refused seek");
 }
