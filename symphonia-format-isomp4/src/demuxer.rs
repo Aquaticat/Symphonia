@@ -2128,6 +2128,22 @@ mod tests {
     }
 
     #[test]
+    fn mp4_short_last_stts_sample_with_edit_list_of_open_end() {
+        // A segment duration of 0 names no end, so the kept sound ends where the media ends.
+        let file = audio_m4a_file(&[(3, 1000), (1, 50)], Some(&[(0, 1000)]), None, false);
+        let mut reader = open_audio(file);
+
+        assert_eq!(reader.tracks()[0].delay, Some(1000));
+        assert_eq!(reader.tracks()[0].num_frames, Some(2050));
+
+        let packets = read_packets(&mut reader);
+        assert_eq!(packets[3].pts, Timestamp::new(2000));
+        assert_eq!(packets[3].block_dur(), Duration::new(1000));
+        assert_eq!(packets[3].trim_end, Duration::new(950));
+        assert_eq!(packets[3].dur, Duration::new(50));
+    }
+
+    #[test]
     fn mp4_short_last_sample_of_alac_is_not_expanded() {
         let file = audio_m4a_file(&[(3, 1000), (1, 50)], None, None, true);
         let mut reader = open_audio(file);
