@@ -779,6 +779,7 @@ mod tests {
         file.extend_from_slice(&vec![0x0a; 134]);
         file.extend_from_slice(&info_with_apps());
         file.extend_from_slice(&tracks(None));
+        file.extend_from_slice(&element(&[0x1f, 0x43, 0xb6, 0x75], &[]));
         file
     }
 
