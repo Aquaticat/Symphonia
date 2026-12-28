@@ -547,13 +547,7 @@ fn is_master(id: &[u8]) -> bool {
     )
 }
 
-fn void_in_range(
-    data: &mut [u8],
-    start: usize,
-    end: usize,
-    target: &[u8],
-    all: bool,
-) -> bool {
+fn void_in_range(data: &mut [u8], start: usize, end: usize, target: &[u8], all: bool) -> bool {
     let mut pos = start;
     let mut found = false;
     while pos < end {

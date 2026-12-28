@@ -152,7 +152,8 @@ impl<'s> MkvReader<'s> {
                 MkvElement::SeekHead => {
                     let seek_head = it.read_master_element::<SeekHeadElement>()?;
                     for element in seek_head.seeks.into_vec() {
-                        let (Some(id), Some(position)) = (element.id, element.position) else {
+                        let (Some(id), Some(position)) = (element.id, element.position)
+                        else {
                             continue;
                         };
                         let element_type = match it.schema().get_element_info(id as u32) {
@@ -503,7 +504,8 @@ impl<'s> MkvReader<'s> {
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
-                let (Some(time), Some(positions)) = (cue_point.time, &cue_point.positions) else {
+                let (Some(time), Some(positions)) = (cue_point.time, &cue_point.positions)
+                else {
                     continue;
                 };
                 let (Some(track), Some(cluster_pos)) = (positions.track, positions.cluster_pos)

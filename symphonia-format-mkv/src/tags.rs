@@ -46,7 +46,8 @@ pub fn make_raw_tags(tag: SimpleTagElement, ctx: &TagContext, out: &mut Vec<RawT
         path.push_str(name);
         // Generate tags.
         for tag in tag.sub_tags {
-            let Some(sub_name) = tag.name.as_deref() else {
+            let Some(sub_name) = tag.name.as_deref()
+            else {
                 continue;
             };
             let path = format!("{}/{}", path, sub_name);
@@ -56,7 +57,8 @@ pub fn make_raw_tags(tag: SimpleTagElement, ctx: &TagContext, out: &mut Vec<RawT
     else if name.eq_ignore_ascii_case("COUNTRY") {
         // COUNTRY tag is a parent tag, but a COUNTRY sub-field will be used instead.
         for tag in tag.sub_tags {
-            let Some(sub_name) = tag.name.as_deref() else {
+            let Some(sub_name) = tag.name.as_deref()
+            else {
                 continue;
             };
             let path = format!("{}/{}", path, sub_name);
@@ -112,7 +114,8 @@ pub fn make_raw_tag(path: String, tag: SimpleTagElement, out: &mut Vec<RawTag>) 
     // sub-fields or the main tag. However, the SORT_WITH nested sub-tag must be mapped as an
     // additional tag.
     for sub_tag in tag.sub_tags {
-        let Some(sub_name) = sub_tag.name else {
+        let Some(sub_name) = sub_tag.name
+        else {
             continue;
         };
         match sub_name.as_ref() {
