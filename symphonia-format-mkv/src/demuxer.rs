@@ -393,15 +393,17 @@ impl<'s> MkvReader<'s> {
             self.current_cluster = self.start_cluster;
         }
 
-        // Save the iterator and cluster states to restore in-case of and error.
+        // Save the iterator, cluster, and queued frame states to restore in-case of an error.
         let iter_state = self.iter.save_state();
         let cluster_state = self.current_cluster;
+        let frames = std::mem::take(&mut self.frames);
 
         match self.seek_track_by_ts(id, tb, ts) {
             Err(err) => {
-                // Restore saved iterator and cluster states.
+                // Restore saved iterator, cluster, and queued frame states.
                 self.iter.restore_state(&iter_state)?;
                 self.current_cluster = cluster_state;
+                self.frames = frames;
                 Err(err)
             }
             value => value,
@@ -409,9 +411,6 @@ impl<'s> MkvReader<'s> {
     }
 
     fn seek_track_by_ts(&mut self, id: u32, tb: TimeBase, ts: Timestamp) -> Result<SeekedTo> {
-        // Queued frames belong to the previous position.
-        self.frames.clear();
-
         log::debug!("seeking track_id={id} to ts={ts}");
 
         // If cues exist, seek to the nearest cue point.

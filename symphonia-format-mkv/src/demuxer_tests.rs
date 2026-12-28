@@ -464,3 +464,40 @@ fn a_middle_seek_with_cues_reads_only_a_few_clusters() {
         invented.cluster_bytes
     );
 }
+
+#[test]
+fn a_refused_seek_keeps_queued_frames() {
+    let layout = Layout {
+        clusters: 4,
+        cues: Cues::WithRelative,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let file = build(layout).bytes;
+    let mut reader = open_bytes(&file);
+    reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(1500), track_id: 1 })
+        .expect("the first seek lands");
+    let packet = reader.next_packet().expect("a packet").expect("a packet");
+    let mut reference = open_bytes(&file);
+    reference
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(1500), track_id: 1 })
+        .expect("the reference seek lands");
+    let before = reference.next_packet().expect("a packet").expect("a packet");
+    let expected = reference.next_packet().expect("a packet").expect("a packet");
+    assert_eq!(packet.pts.get(), before.pts.get());
+    let refused = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 });
+    assert!(
+        matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
+        "a place after the end answered {refused:?}"
+    );
+    let after = reader.next_packet().expect("a packet").expect("a packet");
+    assert_eq!(
+        after.pts.get(),
+        expected.pts.get(),
+        "a queued frame was dropped by a refused seek"
+    );
+}
