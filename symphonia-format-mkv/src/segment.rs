@@ -1241,10 +1241,9 @@ impl EbmlElement<MkvSchema> for CuesElement {
                     // Mandatory element. Skip an incomplete cue point.
                     let point = it.read_master_element::<CuePointElement>()?;
                     let complete = point.time.is_some()
-                        && point
-                            .positions
-                            .as_ref()
-                            .is_some_and(|positions| positions.track.is_some());
+                        && point.positions.as_ref().is_some_and(|positions| {
+                            positions.track.is_some() && positions.cluster_pos.is_some()
+                        });
                     if complete {
                         points.push(point);
                     }
@@ -1307,7 +1306,7 @@ impl EbmlElement<MkvSchema> for CuePointElement {
 #[derive(Debug)]
 pub(crate) struct CueTrackPositionsElement {
     pub(crate) track: Option<NonZeroU64>,
-    pub(crate) cluster_pos: u64,
+    pub(crate) cluster_pos: Option<u64>,
     pub(crate) cluster_rel_pos: Option<u64>,
 }
 
@@ -1352,13 +1351,11 @@ impl EbmlElement<MkvSchema> for CueTrackPositionsElement {
         if track.is_none() {
             log::warn!("missing track in cue track positions, skipping cue position");
         }
+        else if cluster_pos.is_none() {
+            log::warn!("missing position in cue track positions, skipping cue position");
+        }
 
-        Ok(Self {
-            track,
-            cluster_pos: cluster_pos
-                .ok_or(EbmlError::ElementError("mkv: missing position in cue track positions"))?,
-            cluster_rel_pos,
-        })
+        Ok(Self { track, cluster_pos, cluster_rel_pos })
     }
 }
 

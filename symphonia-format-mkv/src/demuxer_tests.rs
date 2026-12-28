@@ -672,3 +672,10 @@ fn mkv_cue_position_without_track_opens_and_seeks() {
     void_all(&mut file, &[0xf7]);
     cue_seek_lands(&file);
 }
+
+#[test]
+fn mkv_cue_position_without_position_opens_and_seeks() {
+    let mut file = build(sound_layout(Cues::WithoutRelative)).bytes;
+    void_all(&mut file, &[0xf1]);
+    cue_seek_lands(&file);
+}
