@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use symphonia_common::xiph::audio::opus;
 use symphonia_core::errors::{Error, Result, decode_error};
 use symphonia_core::io::{BufReader, ReadBytes};
 
@@ -203,6 +204,7 @@ pub(crate) fn extract_frames(
     };
 
     let first_frame = frames.len();
+    let first_pts = pts;
 
     match lacing {
         Lacing::None => {
@@ -303,6 +305,30 @@ pub(crate) fn extract_frames(
                     None => return Ok(false),
                 };
             }
+        }
+    }
+
+    // An Opus packet states its own length. Use it if the file does not state a duration, otherwise
+    // the padding could not be trimmed.
+    if track.is_opus && block_duration.is_none() && track.default_frame_duration.is_none() {
+        // Opus always runs at 48 kHz.
+        let to_ticks = |num_samples: u64| {
+            MatroskaTicks::from(num_samples * 1_000_000 / 48)
+                .into_track_ticks(track.track_time_base)
+        };
+
+        let mut num_samples = 0;
+
+        for frame in frames.range_mut(first_frame..) {
+            let start = to_ticks(num_samples);
+            num_samples += opus::packet_num_frames(&frame.data).unwrap_or(0);
+
+            // If PTS overflows, end the stream.
+            frame.pts = match first_pts.checked_add_unsigned(start) {
+                Some(pts) => pts,
+                None => return Ok(false),
+            };
+            frame.dur = TrackTicks::from(to_ticks(num_samples).get() - start.get());
         }
     }
 

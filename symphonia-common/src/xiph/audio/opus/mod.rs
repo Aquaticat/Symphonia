@@ -123,3 +123,59 @@ impl OpusHead {
         })
     }
 }
+
+/// The number of samples per channel, at 48kHz, that an Opus packet decodes to.
+///
+/// Returns `None` if the packet is too short to state its length.
+///
+/// See section 3 of RFC 6716.
+pub fn packet_num_frames(packet: &[u8]) -> Option<u64> {
+    // The length of one Opus frame, in samples, for each configuration number.
+    #[rustfmt::skip]
+    const FRAME_LENGTHS: [u64; 32] = [
+        // SILK-only.
+        480, 960, 1920, 2880,
+        480, 960, 1920, 2880,
+        480, 960, 1920, 2880,
+        // Hybrid.
+        480, 960,
+        480, 960,
+        // CELT-only.
+        120, 240, 480, 960,
+        120, 240, 480, 960,
+        120, 240, 480, 960,
+        120, 240, 480, 960,
+    ];
+
+    // The first byte is the table-of-contents (TOC) byte. The 5 most significant bits are the
+    // configuration number, and the 2 least significant bits state how many frames follow.
+    let toc = *packet.first()?;
+
+    let num_frames = match toc & 0x3 {
+        0 => 1,
+        1 | 2 => 2,
+        // The 6 least significant bits of the second byte are the number of frames.
+        _ => u64::from(packet.get(1)? & 0x3f),
+    };
+
+    Some(FRAME_LENGTHS[usize::from(toc >> 3)] * num_frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packet_num_frames;
+
+    #[test]
+    fn verify_packet_num_frames() {
+        // One frame of 20 ms, and two frames of 60 ms.
+        assert_eq!(packet_num_frames(&[31 << 3]), Some(960));
+        assert_eq!(packet_num_frames(&[3 << 3 | 1]), Some(5760));
+        // The longest packet of the shortest frames: 48 frames of 2.5 ms.
+        assert_eq!(packet_num_frames(&[16 << 3 | 3, 48]), Some(5760));
+        // The padding and variable bit-rate flags are not part of the number of frames.
+        assert_eq!(packet_num_frames(&[16 << 3 | 3, 0xc0 | 2]), Some(240));
+        // Too short to state a length.
+        assert_eq!(packet_num_frames(&[]), None);
+        assert_eq!(packet_num_frames(&[16 << 3 | 3]), None);
+    }
+}

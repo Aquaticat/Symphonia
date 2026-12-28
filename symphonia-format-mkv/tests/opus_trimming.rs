@@ -29,7 +29,7 @@ fn string(id: &[u8], value: &str) -> Vec<u8> {
     elem(id, value.as_bytes())
 }
 
-fn opus_track(codec_delay: Option<u64>) -> Vec<u8> {
+fn opus_track(codec_delay: Option<u64>, default_duration: Option<u64>) -> Vec<u8> {
     let mut audio = elem(&[0xb5], &48_000.0f64.to_be_bytes());
     audio.extend_from_slice(&uint(&[0x9f], 2));
 
@@ -40,14 +40,23 @@ fn opus_track(codec_delay: Option<u64>) -> Vec<u8> {
     if let Some(delay) = codec_delay {
         track.extend_from_slice(&uint(&[0x56, 0xaa], delay));
     }
-    track.extend_from_slice(&uint(&[0x23, 0xe3, 0x83], 20_000_000));
+    if let Some(duration) = default_duration {
+        track.extend_from_slice(&uint(&[0x23, 0xe3, 0x83], duration));
+    }
     track.extend_from_slice(&elem(&[0xe1], &audio));
     elem(&[0xae], &track)
 }
 
 fn block_group(block_duration: Option<u64>, discard_padding: Option<i64>) -> Vec<u8> {
-    let data = vec![0x81, 0, 0, 0x00, 0xaa, 0xbb];
-    let mut group = elem(&[0xa1], &data);
+    block_group_of(&[0x81, 0, 0, 0x00, 0xaa, 0xbb], block_duration, discard_padding)
+}
+
+fn block_group_of(
+    block: &[u8],
+    block_duration: Option<u64>,
+    discard_padding: Option<i64>,
+) -> Vec<u8> {
+    let mut group = elem(&[0xa1], block);
     if let Some(duration) = block_duration {
         group.extend_from_slice(&uint(&[0x9b], duration));
     }
@@ -88,14 +97,15 @@ fn open(data: Vec<u8>) -> Result<MkvReader<'static>, Error> {
 
 #[test]
 fn verify_opus_codec_delay_sets_track_delay() {
-    let file = mkv_file(&opus_track(Some(6_500_000)), &block_group(None, None));
+    let file = mkv_file(&opus_track(Some(6_500_000), Some(20_000_000)), &block_group(None, None));
     let reader = open(file).expect("valid opus file");
     assert_eq!(reader.tracks()[0].delay, Some(312));
 }
 
 #[test]
 fn verify_opus_discard_padding_trims_last_packet() {
-    let file = mkv_file(&opus_track(None), &block_group(Some(6), Some(14_000_000)));
+    let file =
+        mkv_file(&opus_track(None, Some(20_000_000)), &block_group(Some(6), Some(14_000_000)));
     let mut reader = open(file).expect("valid opus file");
     let packet = reader.next_packet().expect("packet").expect("some packet");
     assert_eq!(packet.dur.get(), 6);
@@ -103,4 +113,28 @@ fn verify_opus_discard_padding_trims_last_packet() {
     assert_eq!(packet.trim_end.get(), 14);
     assert_eq!(packet.block_dur().get(), 20);
     assert_eq!(&packet.data[..], &[0xaa, 0xbb]);
+}
+
+#[test]
+fn verify_opus_discard_padding_trims_a_packet_of_a_file_without_durations() {
+    // One Opus frame of 20 ms.
+    let block = block_group_of(&[0x81, 0, 0, 0x00, 31 << 3, 0xbb], None, Some(11_125_000));
+    let mut reader = open(mkv_file(&opus_track(None, None), &block)).expect("valid opus file");
+    let packet = reader.next_packet().expect("packet").expect("some packet");
+    assert_eq!(packet.trim_start.get(), 0);
+    assert_eq!(packet.trim_end.get(), 11);
+    assert_eq!(packet.dur.get(), 9);
+}
+
+#[test]
+fn verify_laced_opus_packets_of_a_file_without_durations_follow_each_other() {
+    // Three packets of one Opus frame of 2.5 ms each in a block with fixed-size lacing.
+    let block = block_group_of(&[0x81, 0, 0, 0x04, 2, 16 << 3, 16 << 3, 16 << 3], None, None);
+    let mut reader = open(mkv_file(&opus_track(None, None), &block)).expect("valid opus file");
+    let mut places = Vec::new();
+    while let Some(packet) = reader.next_packet().expect("packet") {
+        places.push((packet.pts.get(), packet.dur.get()));
+    }
+    // The packets start at 0, 2.5, and 5 ms, and the last one ends at 7.5 ms.
+    assert_eq!(places, [(0, 2), (2, 3), (5, 2)]);
 }
