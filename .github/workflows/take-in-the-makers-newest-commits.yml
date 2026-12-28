@@ -1,0 +1,54 @@
+name: Take in the makers' newest commits
+
+# This fork is the makers' main with mends of our own on top. Once a day their newer commits are merged,
+# and the result becomes this fork's main only when every test passes. A conflict or a red test ends the run red
+# and leaves main as it was.
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency: take-in-the-makers-newest-commits
+
+jobs:
+  merge:
+    name: Merge, test and push
+
+    runs-on: ubuntu-latest
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Get this fork
+        run: |
+          gh auth setup-git
+          git clone "https://github.com/$GITHUB_REPOSITORY.git" .
+
+      - name: Merge the makers' main
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch https://github.com/pdeljanov/Symphonia.git main
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "Nothing new."
+          else
+            git merge --no-edit --message "Merge the makers' newest commits." FETCH_HEAD
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test
+        if: steps.merge.outputs.new == 'true'
+        run: |
+          rustup install stable
+          rustup default stable
+          cargo test --all --all-features --exclude symphonia-play
+
+      - name: Push
+        if: steps.merge.outputs.new == 'true'
+        run: git push origin HEAD:main
