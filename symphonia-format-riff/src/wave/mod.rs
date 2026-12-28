@@ -302,8 +302,11 @@ impl FormatReader for WavReader<'_> {
         let actual_ts = self.packet_info.get_actual_ts(required_ts);
 
         // Calculate the absolute byte offset of the desired audio frame.
-        let seek_pos =
-            self.data_start_pos + (actual_ts.get() as u64 * self.packet_info.block_size.get());
+        let seek_pos = self
+            .packet_info
+            .get_byte_pos(actual_ts)
+            .and_then(|offset| self.data_start_pos.checked_add(offset))
+            .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
         // If the reader supports seeking we can seek directly to the frame's offset wherever it may
         // be.
@@ -343,6 +346,7 @@ impl FormatReader for WavReader<'_> {
 mod tests {
     use std::io::Cursor;
 
+    use symphonia_core::errors::{Error, SeekErrorKind};
     use symphonia_core::formats::prelude::*;
     use symphonia_core::io::MediaSourceStream;
 
@@ -434,5 +438,171 @@ mod tests {
         let packet = reader.next_packet().unwrap().unwrap();
         assert_eq!(packet.data.len(), 16);
         assert!(reader.next_packet().unwrap().is_none());
+    }
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 31) ^ (i >> 8)) as u8).collect()
+    }
+
+    fn adpcm_wav(format_tag: u16, channels: u16, block_align: u16, data: &[u8]) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&format_tag.to_le_bytes());
+        fmt.extend_from_slice(&channels.to_le_bytes());
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&block_align.to_le_bytes());
+        fmt.extend_from_slice(&4u16.to_le_bytes());
+        let extra_size: u16 = if format_tag == 2 { 32 } else { 2 };
+        fmt.extend_from_slice(&extra_size.to_le_bytes());
+        fmt.extend_from_slice(&vec![0u8; usize::from(extra_size)]);
+        let fmt = riff_chunk(b"fmt ", &fmt);
+
+        let data = riff_chunk(b"data", data);
+
+        let body_len = 4 + fmt.len() + data.len();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&(body_len as u32).to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(&fmt);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    fn pcm_wav_with_data(data: &[u8]) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&8000u32.to_le_bytes());
+        fmt.extend_from_slice(&16000u32.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        let fmt = riff_chunk(b"fmt ", &fmt);
+
+        let data = riff_chunk(b"data", data);
+
+        let body_len = 4 + fmt.len() + data.len();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&(body_len as u32).to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(&fmt);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    fn open_wav(file: Vec<u8>) -> WavReader<'static> {
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        WavReader::try_new(mss, FormatOptions::default()).unwrap()
+    }
+
+    fn packets_from_start(reader: &mut WavReader<'_>) -> Vec<(i64, Vec<u8>)> {
+        let mut packets = Vec::new();
+        while let Some(packet) = reader.next_packet().unwrap() {
+            packets.push((packet.pts.get(), packet.data.to_vec()));
+        }
+        packets
+    }
+
+    fn check_seek_and_back(
+        reader: &mut WavReader<'_>,
+        from_start: &[(i64, Vec<u8>)],
+        packet_frames: i64,
+    ) {
+        let place = 2 * packet_frames + packet_frames / 2;
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(place), track_id: 0 })
+            .unwrap();
+        assert_eq!(landed.actual_ts.get(), 2 * packet_frames);
+        assert!(landed.actual_ts.get() <= place);
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.pts.get(), landed.actual_ts.get());
+        assert!(packet.pts.get() <= place);
+        let expected = from_start
+            .iter()
+            .find(|(pts, _)| *pts == packet.pts.get())
+            .expect("the packet was read from the start");
+        assert_eq!(&packet.data[..], &expected.1[..]);
+
+        let back = packet_frames + packet_frames / 4;
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(back), track_id: 0 })
+            .unwrap();
+        assert_eq!(landed.actual_ts.get(), packet_frames);
+        assert!(landed.actual_ts.get() <= back);
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.pts.get(), landed.actual_ts.get());
+        assert!(packet.pts.get() <= back);
+        let expected = from_start
+            .iter()
+            .find(|(pts, _)| *pts == packet.pts.get())
+            .expect("the packet was read from the start");
+        assert_eq!(&packet.data[..], &expected.1[..]);
+    }
+
+    fn check_end_and_after(reader: &mut WavReader<'_>, num_frames: i64) {
+        let landed = reader
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Timestamp { ts: Timestamp::new(num_frames), track_id: 0 },
+            )
+            .unwrap();
+        assert_eq!(landed.actual_ts.get(), num_frames);
+        assert!(reader.next_packet().unwrap().is_none());
+
+        let refused = reader.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp { ts: Timestamp::new(num_frames + 1), track_id: 0 },
+        );
+        assert!(matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))));
+    }
+
+    fn check_adpcm_seek(
+        format_tag: u16,
+        channels: u16,
+        block_align: u16,
+        blocks_per_packet: usize,
+        frames_per_block: u64,
+    ) {
+        let packet_frames = blocks_per_packet as u64 * frames_per_block;
+        let data = pattern(6 * blocks_per_packet * usize::from(block_align));
+        let file = adpcm_wav(format_tag, channels, block_align, &data);
+        let mut reader = open_wav(file);
+        let from_start = packets_from_start(&mut reader);
+        assert_eq!(from_start.len(), 6);
+        assert_eq!(from_start[0].0, 0);
+        assert_eq!(from_start[1].0, packet_frames as i64);
+
+        check_seek_and_back(&mut reader, &from_start, packet_frames as i64);
+        check_end_and_after(&mut reader, 6 * packet_frames as i64);
+    }
+
+    #[test]
+    fn wav_ima_adpcm_mono_seeks() {
+        check_adpcm_seek(0x0011, 1, 8, 128, 9);
+    }
+
+    #[test]
+    fn wav_ima_adpcm_stereo_seeks() {
+        check_adpcm_seek(0x0011, 2, 16, 128, 9);
+    }
+
+    #[test]
+    fn wav_ms_adpcm_seeks() {
+        check_adpcm_seek(0x0002, 1, 8, 288, 4);
+    }
+
+    #[test]
+    fn wav_pcm_seek_stays_as_it_is() {
+        let packet_frames = 1152u64;
+        let data = pattern(6 * 1152 * 2);
+        let file = pcm_wav_with_data(&data);
+        let mut reader = open_wav(file);
+        let from_start = packets_from_start(&mut reader);
+        assert_eq!(from_start.len(), 6);
+
+        check_seek_and_back(&mut reader, &from_start, packet_frames as i64);
+        check_end_and_after(&mut reader, 6 * packet_frames as i64);
     }
 }

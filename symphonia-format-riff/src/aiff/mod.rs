@@ -439,8 +439,11 @@ impl FormatReader for AiffReader<'_> {
         let actual_ts = self.packet_info.get_actual_ts(required_ts);
 
         // Calculate the absolute byte offset of the desired audio frame.
-        let seek_pos =
-            self.data_start_pos + (actual_ts.get() as u64 * self.packet_info.block_size.get());
+        let seek_pos = self
+            .packet_info
+            .get_byte_pos(actual_ts)
+            .and_then(|offset| self.data_start_pos.checked_add(offset))
+            .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
         // If the reader supports seeking we can seek directly to the frame's offset wherever it may
         // be.

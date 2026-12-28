@@ -389,6 +389,12 @@ impl PacketInfo {
         ts.align_towards_zero(Duration::from(max_frames_per_packet))
             .expect("max_frames_per_packet is non-zero")
     }
+
+    pub fn get_byte_pos(&self, ts: Timestamp) -> Option<u64> {
+        let frames = u64::try_from(ts.get()).ok()?;
+        let blocks = frames / self.frames_per_block.get();
+        blocks.checked_mul(self.block_size.get())
+    }
 }
 
 pub fn next_packet(
