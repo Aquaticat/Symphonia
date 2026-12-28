@@ -113,7 +113,7 @@ impl<'s> MkvReader<'s> {
         let mut attachments = None;
         let mut chapters = None;
 
-        while let Ok(Some(header)) = it.next_header() {
+        while let Ok(Some(header)) = it.next_header_resyncing() {
             match header.element_type() {
                 MkvElement::SeekHead => {
                     let seek_head = it.read_master_element::<SeekHeadElement>()?;
@@ -719,4 +719,148 @@ impl From<EbmlError> for Error {
 
 #[cfg(test)]
 #[path = "demuxer_tests.rs"]
-mod tests;
+mod seek_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::errors::Result;
+    use symphonia_core::formats::{FormatOptions, FormatReader, TrackFlags};
+    use symphonia_core::io::{MediaSourceStream, MediaSourceStreamOptions};
+
+    use super::MkvReader;
+
+    fn element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 8 + payload.len());
+        out.extend_from_slice(id);
+        out.push(0x01);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes()[1..]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_header() -> Vec<u8> {
+        element(&[0x1a, 0x45, 0xdf, 0xa3], &element(&[0x42, 0x82], b"matroska"))
+    }
+
+    fn info(payload: &[u8]) -> Vec<u8> {
+        element(&[0x15, 0x49, 0xa9, 0x66], payload)
+    }
+
+    fn info_with_apps() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&element(&[0x4d, 0x80], b"invented muxer"));
+        payload.extend_from_slice(&element(&[0x57, 0x41], b"invented writer"));
+        info(&payload)
+    }
+
+    fn track_entry(flag_default: Option<u8>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&element(&[0xd7], &[1]));
+        payload.extend_from_slice(&element(&[0x73, 0xc5], &[1]));
+        payload.extend_from_slice(&element(&[0x86], b"V_INVENTED"));
+        if let Some(value) = flag_default {
+            payload.extend_from_slice(&element(&[0x88], &[value]));
+        }
+        element(&[0xae], &payload)
+    }
+
+    fn tracks(flag_default: Option<u8>) -> Vec<u8> {
+        element(&[0x16, 0x54, 0xae, 0x6b], &track_entry(flag_default))
+    }
+
+    fn file_with_info(info: Vec<u8>) -> Vec<u8> {
+        let mut segment = info;
+        segment.extend_from_slice(&tracks(None));
+        let mut file = ebml_header();
+        file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    fn chapters_without_uid() -> Vec<u8> {
+        let mut chapter = Vec::new();
+        chapter.extend_from_slice(&element(&[0x73, 0xc4], &[7]));
+        chapter.extend_from_slice(&element(&[0x91], &[0]));
+        chapter.extend_from_slice(&element(&[0x80], &element(&[0x85], b"Invented chapter")));
+        let edition = element(&[0x45, 0xb9], &element(&[0xb6], &chapter));
+        element(&[0x10, 0x43, 0xa7, 0x70], &edition)
+    }
+
+    fn file_with_chapters(chapters: Vec<u8>) -> Vec<u8> {
+        let mut segment = info_with_apps();
+        segment.extend_from_slice(&chapters);
+        segment.extend_from_slice(&tracks(None));
+        let mut file = ebml_header();
+        file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    fn file_with_junk_after_unknown_size_segment(junk: &[u8]) -> Vec<u8> {
+        let mut file = ebml_header();
+        file.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]);
+        file.extend_from_slice(junk);
+        file.extend_from_slice(&info_with_apps());
+        file.extend_from_slice(&tracks(None));
+        file.extend_from_slice(&element(&[0x1f, 0x43, 0xb6, 0x75], &[]));
+        file
+    }
+
+    fn read_mkv(bytes: Vec<u8>) -> Result<MkvReader<'static>> {
+        let mss = MediaSourceStream::new(
+            Box::new(Cursor::new(bytes)),
+            MediaSourceStreamOptions::default(),
+        );
+        MkvReader::try_new(mss, FormatOptions::default())
+    }
+
+    #[test]
+    fn mkv_without_muxing_or_writing_app_opens() {
+        let missing_muxing = info(&element(&[0x57, 0x41], b"invented writer"));
+        let missing_writing = info(&element(&[0x4d, 0x80], b"invented muxer"));
+
+        let _ = read_mkv(file_with_info(info_with_apps())).unwrap();
+        let _ = read_mkv(file_with_info(missing_muxing)).unwrap();
+        let _ = read_mkv(file_with_info(missing_writing)).unwrap();
+        let _ = read_mkv(file_with_info(info(&[]))).unwrap();
+    }
+
+    #[test]
+    fn mkv_chapter_edition_without_uid_opens() {
+        let reader = read_mkv(file_with_chapters(chapters_without_uid())).unwrap();
+        assert_eq!(reader.chapters().unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn mkv_with_junk_after_unknown_size_segment_opens() {
+        let reader = read_mkv(file_with_junk_after_unknown_size_segment(&[0x0a; 134])).unwrap();
+        assert_eq!(reader.tracks().len(), 1);
+    }
+
+    #[test]
+    fn mkv_global_elements_in_junk_do_not_hide_tracks() {
+        let junk = [0x0a, 0xec, 0x40, 0x64, 0xbf, 0x40, 0x64];
+        let reader = read_mkv(file_with_junk_after_unknown_size_segment(&junk)).unwrap();
+        assert_eq!(reader.tracks().len(), 1);
+    }
+
+    fn file_with_track_flag(flag_default: Option<u8>) -> Vec<u8> {
+        let mut segment = info_with_apps();
+        segment.extend_from_slice(&tracks(flag_default));
+        let mut file = ebml_header();
+        file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    #[test]
+    fn mkv_track_without_flag_default_is_default() {
+        let reader = read_mkv(file_with_track_flag(None)).unwrap();
+        assert!(reader.tracks()[0].flags.contains(TrackFlags::DEFAULT));
+
+        let reader = read_mkv(file_with_track_flag(Some(0))).unwrap();
+        assert!(!reader.tracks()[0].flags.contains(TrackFlags::DEFAULT));
+
+        let reader = read_mkv(file_with_track_flag(Some(1))).unwrap();
+        assert!(reader.tracks()[0].flags.contains(TrackFlags::DEFAULT));
+    }
+}
