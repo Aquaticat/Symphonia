@@ -635,7 +635,7 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
             match EbmlElementHeader::read(&mut self.reader, depth, &self.schema) {
                 Ok(header) => {
                     let fits_parent = parent_end
-                        .map(|parent_end| header.end().map_or(true, |end| end <= parent_end))
+                        .map(|parent_end| header.end().is_none_or(|end| end <= parent_end))
                         .unwrap_or(true);
                     if fits_parent && header.is_valid(parent_id) == Some(true) {
                         self.current = Some(header);
