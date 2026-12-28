@@ -503,7 +503,7 @@ impl<'s> MkvReader<'s> {
                 .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
             for cue_point in &cues.points {
-                let Some(time) = cue_point.time else {
+                let (Some(time), Some(positions)) = (cue_point.time, &cue_point.positions) else {
                     continue;
                 };
                 if time > ts {
@@ -511,9 +511,9 @@ impl<'s> MkvReader<'s> {
                 }
                 target_cue_point = Some((
                     time,
-                    cue_point.positions.track,
-                    cue_point.positions.cluster_pos,
-                    cue_point.positions.cluster_rel_pos,
+                    positions.track,
+                    positions.cluster_pos,
+                    positions.cluster_rel_pos,
                 ));
             }
 
