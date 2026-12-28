@@ -35,8 +35,9 @@ fn content_encoding(algo: u64, settings: &[u8]) -> Vec<u8> {
 }
 
 fn mkv_file(track_children: &[u8], frame: &[u8]) -> Vec<u8> {
-    let mut info = string(&[0x4d, 0x80], "test");
-    info.extend_from_slice(&string(&[0x57, 0x41], "test"));
+    let mut info_data = string(&[0x4d, 0x80], "test");
+    info_data.extend_from_slice(&string(&[0x57, 0x41], "test"));
+    let info = elem(&[0x15, 0x49, 0xa9, 0x66], &info_data);
 
     let mut track = uint(&[0xd7], 1);
     track.extend_from_slice(&uint(&[0x73, 0xc5], 1));
