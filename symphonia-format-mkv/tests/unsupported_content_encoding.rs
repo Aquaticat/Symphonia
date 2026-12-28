@@ -31,24 +31,37 @@ fn content_encoding(algo: u64) -> Vec<u8> {
     elem(&[0x6d, 0x80], &elem(&[0x62, 0x40], &compression))
 }
 
-fn mkv_file(track_children: &[u8], frame: &[u8]) -> Vec<u8> {
+fn track(num: u8, track_type: u64, codec: &str, children: &[u8]) -> Vec<u8> {
+    let mut track = uint(&[0xd7], u64::from(num));
+    track.extend_from_slice(&uint(&[0x73, 0xc5], u64::from(num)));
+    track.extend_from_slice(&uint(&[0x83], track_type));
+    track.extend_from_slice(&string(&[0x86], codec));
+    track.extend_from_slice(children);
+    elem(&[0xae], &track)
+}
+
+fn block(track_num: u8, frame: &[u8]) -> Vec<u8> {
+    let mut data = vec![0x80 | track_num, 0, 0, 0x80];
+    data.extend_from_slice(frame);
+    elem(&[0xa3], &data)
+}
+
+fn mkv_file(tracks: &[Vec<u8>], blocks: &[Vec<u8>]) -> Vec<u8> {
     let mut info_data = string(&[0x4d, 0x80], "test");
     info_data.extend_from_slice(&string(&[0x57, 0x41], "test"));
     let info = elem(&[0x15, 0x49, 0xa9, 0x66], &info_data);
 
-    let mut track = uint(&[0xd7], 1);
-    track.extend_from_slice(&uint(&[0x73, 0xc5], 1));
-    track.extend_from_slice(&uint(&[0x83], 2));
-    track.extend_from_slice(&string(&[0x86], "TEST"));
-    track.extend_from_slice(track_children);
+    let mut tracks_payload = Vec::new();
+    for entry in tracks {
+        tracks_payload.extend_from_slice(entry);
+    }
+    let tracks = elem(&[0x16, 0x54, 0xae, 0x6b], &tracks_payload);
 
-    let tracks = elem(&[0x16, 0x54, 0xae, 0x6b], &elem(&[0xae], &track));
-
-    let mut block = vec![0x81, 0, 0, 0x80];
-    block.extend_from_slice(frame);
-    let mut cluster = uint(&[0xe7], 0);
-    cluster.extend_from_slice(&elem(&[0xa3], &block));
-    let cluster = elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster);
+    let mut cluster_data = uint(&[0xe7], 0);
+    for block_data in blocks {
+        cluster_data.extend_from_slice(block_data);
+    }
+    let cluster = elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_data);
 
     let mut segment_payload = info;
     segment_payload.extend_from_slice(&tracks);
@@ -68,28 +81,40 @@ fn open(data: Vec<u8>) -> Result<MkvReader<'static>, Error> {
     MkvReader::try_new(mss, FormatOptions::default())
 }
 
-#[test]
-fn verify_unsupported_content_encodings_are_refused() {
-    let encryption = elem(
-        &[0x6d, 0x80],
-        &elem(&[0x62, 0x40], &uint(&[0x50, 0x33], 1)),
-    );
-    let cases = [
-        (content_encoding(0), "mkv: zlib content encoding is not supported"),
-        (content_encoding(1), "mkv: bzlib content encoding is not supported"),
-        (content_encoding(2), "mkv: lzo1x content encoding is not supported"),
-        (encryption, "mkv: encrypted content encoding is not supported"),
-    ];
+fn pcm_audio() -> Vec<u8> {
+    let bit_depth = uint(&[0x62, 0x64], 16);
+    elem(&[0xe1], &bit_depth)
+}
 
-    for (children, expected) in cases {
-        let file = mkv_file(&children, &[0xaa]);
-        let err = match open(file) {
-            Err(err) => err,
-            Ok(_) => panic!("expected refusal: {expected}"),
-        };
-        match err {
-            Error::Unsupported(msg) => assert_eq!(msg, expected),
-            other => panic!("expected unsupported error, got {other:?}"),
-        }
-    }
+#[test]
+fn verify_unsupported_track_is_refused_but_file_opens() {
+    // A plain PCM sound track beside a zlib-packed subtitle track.
+    let sound = track(1, 2, "A_PCM/INT/LIT", &pcm_audio());
+    let subtitle = track(2, 17, "S_TEXT/UTF8", &content_encoding(0));
+    let sound_block = block(1, &[0xaa, 0xbb]);
+    let subtitle_block = block(2, &[0xde, 0xad]);
+    let file = mkv_file(
+        &[sound, subtitle],
+        &[subtitle_block.clone(), sound_block],
+    );
+    let mut reader = open(file).expect("file opens with a refused subtitle track");
+    assert_eq!(reader.tracks().len(), 2);
+    assert!(reader.tracks()[0].codec_params.is_some());
+    assert!(reader.tracks()[1].codec_params.is_none());
+    let packet = reader.next_packet().expect("packet").expect("sound packet");
+    assert_eq!(packet.track_id, 1);
+    assert_eq!(&packet.data[..], &[0xaa, 0xbb]);
+    assert!(reader.next_packet().expect("end of stream").is_none());
+
+    // A zlib-packed sound track is listed but has no codec and yields no packets.
+    let sound = track(1, 2, "A_PCM/INT/LIT", &{
+        let mut children = pcm_audio();
+        children.extend_from_slice(&content_encoding(0));
+        children
+    });
+    let file = mkv_file(&[sound], &[block(1, &[0xaa, 0xbb])]);
+    let mut reader = open(file).expect("file opens with a refused sound track");
+    assert_eq!(reader.tracks().len(), 1);
+    assert!(reader.tracks()[0].codec_params.is_none());
+    assert!(reader.next_packet().expect("end of stream").is_none());
 }

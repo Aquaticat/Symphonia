@@ -164,6 +164,10 @@ pub(crate) fn extract_frames(
     let track =
         tracks.get(&track_num).ok_or(Error::DecodeError("mkv: unvalid track number for block"))?;
 
+    if track.refused {
+        return Ok(true);
+    }
+
     let mut pts = match calculate_block_pts(cluster_ts, block_rel_ts, track) {
         Some(pts) => pts,
         _ => return Ok(false),

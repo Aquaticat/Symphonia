@@ -47,32 +47,36 @@ pub struct TrackState {
     pub(crate) track_timestamp_scale: f64,
     /// The bytes stripped from the start of every frame by header stripping.
     pub(crate) frame_prefix: Box<[u8]>,
+    /// Whether the track's content encoding cannot be undone and its frames must be dropped.
+    pub(crate) refused: bool,
 }
 
-fn validate_content_encodings(encodings: &[ContentEncodingElement]) -> Result<()> {
+fn content_encoding_unsupported(
+    encodings: &[ContentEncodingElement],
+) -> Option<&'static str> {
     for encoding in encodings {
         if encoding.encoding_type != 0 {
-            return unsupported_error("mkv: encrypted content encoding is not supported");
+            return Some("mkv: encrypted content encoding is not supported");
         }
 
         let Some(compression) = &encoding.compression else {
-            return unsupported_error("mkv: content encoding without compression is not supported");
+            return Some("mkv: content encoding without compression is not supported");
         };
 
         match compression.algo {
-            0 => return unsupported_error("mkv: zlib content encoding is not supported"),
-            1 => return unsupported_error("mkv: bzlib content encoding is not supported"),
-            2 => return unsupported_error("mkv: lzo1x content encoding is not supported"),
+            0 => return Some("mkv: zlib content encoding is not supported"),
+            1 => return Some("mkv: bzlib content encoding is not supported"),
+            2 => return Some("mkv: lzo1x content encoding is not supported"),
             3 => {
                 if encoding.scope & !0x3 != 0 {
-                    return unsupported_error("mkv: content encoding scope is not supported");
+                    return Some("mkv: content encoding scope is not supported");
                 }
             }
-            _ => return unsupported_error("mkv: unsupported content compression algorithm"),
+            _ => return Some("mkv: unsupported content compression algorithm"),
         }
     }
 
-    Ok(())
+    None
 }
 
 /// Matroska (MKV) and WebM demultiplexer.
@@ -309,8 +313,32 @@ impl<'s> MkvReader<'s> {
         let mut tracks = Vec::new();
         let mut track_states = HashMap::new();
 
-        for track in segment_tracks.tracks {
-            validate_content_encodings(&track.content_encodings)?;
+        for mut track in segment_tracks.tracks {
+            // TODO: This should be 64-bit, but track IDs are 32-bit.
+            let track_num = u32::try_from(track.number.get())
+                .map_err(|_| Error::Unsupported("mkv: track number too large (report this)"))?;
+
+            let mut refused = content_encoding_unsupported(&track.content_encodings);
+            let frame_prefix = content_encoding_prefix(&track.content_encodings, 1);
+            let private_prefix = content_encoding_prefix(&track.content_encodings, 2);
+
+            if refused.is_none() && (frame_prefix.is_none() || private_prefix.is_none()) {
+                refused = Some("mkv: header removal prefix exceeds limit");
+            }
+
+            if let Some(reason) = refused {
+                warn!("ignoring track {track_num}: {reason}");
+            }
+            else if let Some(prefix) = private_prefix.as_deref() {
+                if !prefix.is_empty() {
+                    if let Some(private) = track.codec_private.as_mut() {
+                        let mut buf = Vec::with_capacity(prefix.len() + private.len());
+                        buf.extend_from_slice(prefix);
+                        buf.extend_from_slice(private);
+                        *private = buf.into_boxed_slice();
+                    }
+                }
+            }
 
             // The track's timebase is scaled by the track timestamp scale.
             let track_time_base = time_base
@@ -319,14 +347,13 @@ impl<'s> MkvReader<'s> {
 
             // Create the track state.
             let state = TrackState {
-                // TODO: This should be 64-bit, but track IDs are 32-bit.
-                track_num: u32::try_from(track.number.get())
-                    .map_err(|_| Error::Unsupported("mkv: track number too large (report this)"))?,
+                track_num,
                 default_frame_duration: track.default_duration,
                 codec_delay: track.codec_delay,
                 track_time_base,
                 track_timestamp_scale: track.track_timestamp_scale,
-                frame_prefix: content_encoding_prefix(&track.content_encodings, 1)?,
+                frame_prefix: frame_prefix.unwrap_or_default(),
+                refused: refused.is_some(),
             };
 
             // Create the track.
@@ -343,8 +370,10 @@ impl<'s> MkvReader<'s> {
 
             tr.with_flags(track.flags);
 
-            if let Some(codec_params) = make_track_codec_params(track)? {
-                tr.with_codec_params(codec_params);
+            if refused.is_none() {
+                if let Some(codec_params) = make_track_codec_params(track)? {
+                    tr.with_codec_params(codec_params);
+                }
             }
 
             tracks.push(tr);

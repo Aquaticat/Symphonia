@@ -46,8 +46,7 @@ fn mkv_file(settings_list: &[Vec<u8>]) -> Vec<u8> {
     track.extend_from_slice(&encoding);
     let tracks = elem(&[0x16, 0x54, 0xae, 0x6b], &elem(&[0xae], &track));
 
-    let mut block = vec![0x81, 0, 0, 0x80, 0xaa];
-    block.extend_from_slice(&[]);
+    let block = vec![0x81, 0, 0, 0x80, 0xaa];
     let mut cluster_data = uint(&[0xe7], 0);
     cluster_data.extend_from_slice(&elem(&[0xa3], &block));
     let cluster = elem(&[0x1f, 0x43, 0xb6, 0x75], &cluster_data);
@@ -79,12 +78,9 @@ fn verify_header_removal_prefix_is_bounded() {
 
     for settings_list in [vec![vec![0x55; 4097]], vec![vec![0x55; 2049], vec![0x55; 2049]]] {
         let file = mkv_file(&settings_list);
-        match open(file) {
-            Err(Error::DecodeError(msg)) => {
-                assert_eq!(msg, "mkv: header removal prefix exceeds limit")
-            }
-            Err(other) => panic!("expected a decode error, got {other:?}"),
-            Ok(_) => panic!("expected a prefix over the bound to be refused"),
-        }
+        let mut reader = open(file).expect("the file opens with the track refused");
+        assert_eq!(reader.tracks().len(), 1);
+        assert!(reader.tracks()[0].codec_params.is_none());
+        assert!(reader.next_packet().expect("end of stream").is_none());
     }
 }
