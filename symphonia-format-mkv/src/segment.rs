@@ -27,6 +27,11 @@ use crate::schema::{MkvElement, MkvSchema};
 use crate::sub_fields::*;
 use crate::tags::{TagContext, Target, make_raw_tags, map_std_tag};
 
+/// Real files strip a few octets from each frame, typically 3 to about 40. Bound the total
+/// header-stripping prefix so a block with many laced frames cannot multiply a large
+/// file-supplied prefix into an unbounded allocation.
+const MAX_HEADER_REMOVAL_PREFIX: usize = 4096;
+
 const MKV_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_MATROSKA,
     short_name: "mkv",
@@ -164,6 +169,14 @@ impl From<NonZeroU64> for NonZeroMatroskaTicks {
 /// Matroska ticks are timestamps or durations stored in nanoseconds.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SignedMatroskaTicks(i64);
+
+impl SignedMatroskaTicks {
+    /// Get the underlying nanosecond value.
+    #[inline]
+    pub(crate) const fn get(self) -> i64 {
+        self.0
+    }
+}
 
 impl From<i64> for SignedMatroskaTicks {
     #[inline]
@@ -355,6 +368,7 @@ pub(crate) struct TrackElement {
     pub(crate) codec_private: Option<Box<[u8]>>,
     pub(crate) codec_delay: MatroskaTicks,
     pub(crate) block_addition_mappings: Vec<BlockAdditionMappingElement>,
+    pub(crate) content_encodings: Vec<ContentEncodingElement>,
     pub(crate) audio: Option<AudioElement>,
     pub(crate) video: Option<VideoElement>,
     pub(crate) default_duration: Option<NonZeroMatroskaTicks>,
@@ -375,6 +389,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut audio = None;
         let mut video = None;
         let mut block_addition_mappings = Vec::new();
+        let mut content_encodings = Vec::new();
         let mut codec_id = None;
         let mut codec_private = None;
         let mut codec_delay = None;
@@ -432,6 +447,11 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 MkvElement::BlockAdditionMapping => {
                     // Non-mandatory element.
                     block_addition_mappings.push(it.read_master_element()?);
+                }
+                MkvElement::ContentEncodings => {
+                    // Non-mandatory element.
+                    content_encodings =
+                        it.read_master_element::<ContentEncodingsElement>()?.encodings;
                 }
                 MkvElement::DefaultDuration => {
                     // Non-mandatory. May not be 0. No schema-defined default.
@@ -525,6 +545,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
             codec_private,
             codec_delay,
             block_addition_mappings,
+            content_encodings,
             audio,
             video,
             default_duration,
@@ -534,6 +555,159 @@ impl EbmlElement<MkvSchema> for TrackElement {
             flags,
         })
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ContentEncodingsElement {
+    pub(crate) encodings: Vec<ContentEncodingElement>,
+}
+
+impl EbmlElement<MkvSchema> for ContentEncodingsElement {
+    const TYPE: MkvElement = MkvElement::ContentEncodings;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut encodings = Vec::new();
+
+        while let Some(child) = it.next_header()? {
+            match child.element_type() {
+                MkvElement::ContentEncoding => {
+                    encodings.push(it.read_master_element()?);
+                }
+                other => {
+                    log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
+                }
+            }
+        }
+
+        Ok(Self { encodings })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct ContentEncodingElement {
+    pub(crate) order: u64,
+    pub(crate) scope: u64,
+    pub(crate) encoding_type: u64,
+    pub(crate) compression: Option<ContentCompressionElement>,
+}
+
+impl EbmlElement<MkvSchema> for ContentEncodingElement {
+    const TYPE: MkvElement = MkvElement::ContentEncoding;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut order = 0;
+        let mut scope = 1;
+        let mut encoding_type = 0;
+        let mut compression = None;
+
+        while let Some(child) = it.next_header()? {
+            match child.element_type() {
+                MkvElement::ContentEncodingOrder => {
+                    // Mandatory element. Schema-defined default is 0.
+                    order = it.read_u64_default(0)?;
+                }
+                MkvElement::ContentEncodingScope => {
+                    // Mandatory element. Schema-defined default is 1 (frame data).
+                    scope = it.read_u64_default(1)?;
+                }
+                MkvElement::ContentEncodingType => {
+                    // Mandatory element. Schema-defined default is 0 (compression).
+                    encoding_type = it.read_u64_default(0)?;
+                }
+                MkvElement::ContentCompression => {
+                    // Non-mandatory element.
+                    compression = Some(it.read_master_element()?);
+                }
+                other => {
+                    log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
+                }
+            }
+        }
+
+        Ok(Self { order, scope, encoding_type, compression })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct ContentCompressionElement {
+    pub(crate) algo: u64,
+    pub(crate) settings: Option<Box<[u8]>>,
+    pub(crate) settings_too_large: bool,
+}
+
+impl EbmlElement<MkvSchema> for ContentCompressionElement {
+    const TYPE: MkvElement = MkvElement::ContentCompression;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut algo = 0;
+        let mut settings = None;
+        let mut settings_too_large = false;
+
+        while let Some(child) = it.next_header()? {
+            match child.element_type() {
+                MkvElement::ContentCompAlgo => {
+                    // Mandatory element. Schema-defined default is 0 (zlib).
+                    algo = it.read_u64_default(0)?;
+                }
+                MkvElement::ContentCompSettings => {
+                    // Non-mandatory element. No schema-defined default.
+                    let mut buf = [0u8; MAX_HEADER_REMOVAL_PREFIX];
+                    match it.read_binary_into(&mut buf) {
+                        Ok(size) => settings = Some(buf[..size].to_vec().into_boxed_slice()),
+                        Err(EbmlError::BufferTooSmall) => settings_too_large = true,
+                        Err(err) => return Err(err),
+                    }
+                }
+                other => {
+                    log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
+                }
+            }
+        }
+
+        Ok(Self { algo, settings, settings_too_large })
+    }
+}
+
+/// Build the leading bytes to restore to data modified by header stripping encodings.
+pub(crate) fn content_encoding_prefix(
+    encodings: &[ContentEncodingElement],
+    scope: u64,
+) -> Option<Box<[u8]>> {
+    let mut parts = Vec::new();
+    let mut prefix_len = 0usize;
+
+    for encoding in encodings {
+        if encoding.encoding_type != 0 || encoding.scope & scope == 0 {
+            continue;
+        }
+
+        if let Some(compression) = &encoding.compression {
+            if compression.algo == 3 {
+                if compression.settings_too_large {
+                    return None;
+                }
+                if let Some(settings) = compression.settings.as_deref() {
+                    prefix_len = prefix_len.checked_add(settings.len())?;
+                    if prefix_len > MAX_HEADER_REMOVAL_PREFIX {
+                        return None;
+                    }
+                    parts.push((encoding.order, settings));
+                }
+            }
+        }
+    }
+
+    // Decoding starts with the highest order, so the lowest order bytes end up first.
+    parts.sort_by_key(|(order, _)| *order);
+
+    let mut prefix = Vec::with_capacity(prefix_len);
+    for (_, settings) in parts {
+        prefix.extend_from_slice(settings);
+    }
+
+    Some(prefix.into_boxed_slice())
 }
 
 #[allow(dead_code)]
