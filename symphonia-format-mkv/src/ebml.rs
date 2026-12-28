@@ -598,8 +598,9 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     /// The resync searches forward for the next known element valid in the current parent, one
     /// byte at a time, and stops after `RESYNC_MAX_BYTES` bytes or at the end of the parent.
     pub(crate) fn next_header_resyncing(&mut self) -> Result<Option<&EbmlElementHeader<S>>> {
-        match self.next_header() {
-            Ok(header) => Ok(header),
+        // The answer is read again from `current`, so that the borrow ends here: a resync needs `self`.
+        match self.next_header().map(|_| ()) {
+            Ok(()) => Ok(self.current.as_ref()),
             Err(err)
                 if matches!(
                     err,
