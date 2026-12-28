@@ -6,7 +6,7 @@ use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::{
     AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_FLAC,
 };
-use symphonia_core::formats::FormatReader;
+use symphonia_core::formats::{FormatReader, SeekMode, SeekTo};
 use symphonia_core::io::{MediaSourceStream, Monitor};
 use symphonia_core::packet::Packet;
 use symphonia_core::units::{Duration, Timestamp};
@@ -330,4 +330,68 @@ fn decode_large_side_predictor_does_not_overflow() {
     let decoded = decode_frame(&mut decoder, frame);
 
     assert_eq!(decoded.len(), 64);
+}
+
+fn old_variable_frames_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+
+    let packed = (44_100u64 << 44) | ((16u64 - 1) << 36) | 32u64;
+
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out.extend_from_slice(&32u16.to_be_bytes());
+    out.extend_from_slice(&[0u8; 6]);
+    out.extend_from_slice(&packed.to_be_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+
+    for (sequence, base) in [(0u64, 100i64), (16u64, 200i64)] {
+        let header = frame_header(16, 0, 0x4, false, sequence);
+        let samples: Vec<i64> = (0..16).map(|i| base + i).collect();
+        let mut bw = BitWriter::new();
+        write_verbatim_subframe(&mut bw, 16, &samples);
+        out.extend_from_slice(&finish_frame(header, bw));
+    }
+
+    out
+}
+
+#[test]
+fn decode_old_variable_block_size_headers() {
+    let file = old_variable_frames_stream();
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+    let mut reader = FlacReader::try_new(mss, Default::default()).expect("old stream opens");
+
+    let params = match reader.tracks()[0].codec_params.as_ref() {
+        Some(CodecParameters::Audio(params)) => params.clone(),
+        _ => panic!("expected an audio track"),
+    };
+
+    let mut decoder = FlacDecoder::try_new(&params, &AudioDecoderOptions::default()).unwrap();
+    let mut samples = Vec::new();
+    let mut timestamps = Vec::new();
+
+    while let Some(packet) = reader.next_packet().unwrap() {
+        timestamps.push(packet.pts.get());
+
+        let audio = decoder.decode(&packet).unwrap();
+        let mut chunk = vec![0i32; audio.samples_interleaved()];
+        audio.copy_to_slice_interleaved(&mut chunk);
+        samples.extend(chunk);
+    }
+
+    assert_eq!(timestamps, vec![0, 16]);
+
+    let expected: Vec<i32> = (100..116)
+        .chain(200..216)
+        .map(|sample: i32| sample << 16)
+        .collect();
+    assert_eq!(samples, expected);
+
+    let to = SeekTo::Timestamp { ts: Timestamp::new(16), track_id: 0 };
+    let seeked = reader.seek(SeekMode::Accurate, to).unwrap();
+    assert_eq!(seeked.actual_ts, Timestamp::new(16));
+
+    let packet = reader.next_packet().unwrap().unwrap();
+    assert_eq!(packet.pts, Timestamp::new(16));
 }

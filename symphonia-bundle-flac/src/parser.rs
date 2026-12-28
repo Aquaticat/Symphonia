@@ -227,7 +227,7 @@ impl PacketBuilder {
     }
 
     fn try_build(&mut self, stream_info: &StreamInfo, frag: Fragment) -> Option<ParsedPacket> {
-        let (header, data) = if frag.crc_match {
+        let (mut header, data) = if frag.crc_match {
             // The fragment has a CRC that matches the expected CRC.
             (frag.parse_header()?, frag.data)
         }
@@ -268,6 +268,8 @@ impl PacketBuilder {
 
         // Drop all existing fragments.
         self.frags.clear();
+
+        normalize_frame_header(stream_info, &mut header);
 
         let sync = calc_sync_info(stream_info, &header);
 
@@ -366,7 +368,10 @@ impl PacketParser {
                 // frame header in its entirety.
                 if is_likely_frame_header(frame) {
                     // Parse the frame header from the frame buffer.
-                    if let Ok(header) = read_frame_header(&mut BufReader::new(&frame[2..]), sync) {
+                    if let Ok(mut header) = read_frame_header(&mut BufReader::new(&frame[2..]), sync)
+                    {
+                        normalize_frame_header(&self.info, &mut header);
+
                         // Get the last header to check monotonicity in the strict header check.
                         let last_header = self.builder.last_header();
 
@@ -532,7 +537,9 @@ impl PacketParser {
 
             frame_pos = reader.pos() - 2;
 
-            if let Ok(header) = read_frame_header(reader, sync) {
+            if let Ok(mut header) = read_frame_header(reader, sync) {
+                normalize_frame_header(&self.info, &mut header);
+
                 // Do a strict frame header check with no previous header.
                 if strict_frame_header_check(&self.info, &header, None) {
                     break header;
@@ -568,6 +575,17 @@ impl PacketParser {
         self.info = info;
         self.builder.set_max_frame_size(max_frame_size);
         self.soft_reset();
+    }
+}
+
+fn normalize_frame_header(stream_info: &StreamInfo, header: &mut FrameHeader) {
+    // Before the blocking strategy bit existed, variable block size streams coded a sample number
+    // even though the bit was not set. Treat that number as a sample number when the stream
+    // information declares a variable block size.
+    if stream_info.block_len_max != stream_info.block_len_min {
+        if let BlockSequence::ByFrame(sequence) = header.block_sequence {
+            header.block_sequence = BlockSequence::BySample(u64::from(sequence));
+        }
     }
 }
 
