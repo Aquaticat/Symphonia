@@ -397,13 +397,13 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     }
 
     /// Restore the state of the iterator.
-    pub(crate) fn restore_state(&mut self, state: EbmlIteratorState<S>) -> Result<()>
+    pub(crate) fn restore_state(&mut self, state: &EbmlIteratorState<S>) -> Result<()>
     where
         R: MediaSource,
     {
         self.reader.seek(SeekFrom::Start(state.pos))?;
         self.current = state.current;
-        self.stack = state.stack;
+        self.stack = state.stack.clone();
         Ok(())
     }
 
