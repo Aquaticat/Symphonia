@@ -690,3 +690,19 @@ fn mkv_tag_without_name_opens_and_sounds() {
     let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
     opens_and_sounds(&file);
 }
+
+fn attachment_extra(file_body: &[u8]) -> Vec<u8> {
+    ebml(&[0x19, 0x41, 0xa4, 0x69], &ebml(&[0x61, 0xa7], file_body))
+}
+
+#[test]
+fn mkv_attachment_without_uid_opens_and_sounds() {
+    let mut body = ebml_string(&[0x46, 0x6e], "invented.txt");
+    body.extend(ebml_string(&[0x46, 0x60], "text/plain"));
+    body.extend(ebml(&[0x46, 0x5c], b"invented attachment"));
+    let extra = attachment_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    let reader = open_bytes(&file);
+    assert_eq!(reader.attachments().len(), 1);
+    opens_and_sounds(&file);
+}

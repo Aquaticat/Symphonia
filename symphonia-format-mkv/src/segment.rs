@@ -1839,7 +1839,7 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
 
 #[derive(Debug)]
 pub(crate) struct AttachedFileElement {
-    pub(crate) uid: NonZeroU64,
+    pub(crate) uid: Option<NonZeroU64>,
     pub(crate) name: String,
     pub(crate) desc: Option<String>,
     pub(crate) media_type: String,
@@ -1888,8 +1888,12 @@ impl EbmlElement<MkvSchema> for AttachedFileElement {
             }
         }
 
+        if uid.is_none() {
+            log::warn!("missing attached file uid, keeping attachment without a uid");
+        }
+
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing attached file uid"))?,
+            uid,
             name: name.ok_or(EbmlError::ElementError("mkv: missing attached file name"))?,
             desc,
             media_type: media_type
@@ -1929,7 +1933,9 @@ impl EbmlElement<MkvSchema> for AttachmentsElement {
 impl AttachmentsElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
         self.attached_files.iter().for_each(|file| {
-            target_tags.insert(TargetUid::Attachment(file.uid.get()), Default::default());
+            if let Some(uid) = file.uid {
+                target_tags.insert(TargetUid::Attachment(uid.get()), Default::default());
+            }
         })
     }
 
