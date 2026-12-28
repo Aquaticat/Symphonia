@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use symphonia_core::errors::{Error, SeekErrorKind};
 use symphonia_core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia_core::io::{MediaSource, MediaSourceStream};
+use symphonia_core::meta::RawValue;
 use symphonia_core::units::Timestamp;
 
 use super::MkvReader;
@@ -1007,4 +1008,147 @@ fn mkv_edition_display_without_name_opens_and_sounds() {
     let extra = chapters_extra(&body);
     let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
     opens_and_sounds(&file);
+}
+
+fn title_extra(title: &str) -> Vec<u8> {
+    // A Tags element with one untargeted TITLE tag.
+    let simple = ebml_string(&[0x45, 0xa3], "TITLE");
+    let simple = {
+        let mut body = simple;
+        body.extend(ebml_string(&[0x44, 0x87], title));
+        ebml(&[0x67, 0xc8], &body)
+    };
+    ebml(&[0x12, 0x54, 0xc3, 0x67], &ebml(&[0x73, 0x73], &simple))
+}
+
+fn build_with_title_and_tags(info_title: &str, tags: &[u8]) -> Vec<u8> {
+    // Rebuild a file in the shape build_full makes, but with a Title in Info and Tags before the
+    // clusters.
+    let layout = sound_layout(Cues::None);
+    let frame_bytes: Vec<u8> =
+        vec![0_u8; (layout.rate as usize / 100) * usize::from(layout.channels) * 2];
+    let mut header = ebml(&[0x1A, 0x45, 0xDF, 0xA3], &{
+        let mut body = ebml_uint(&[0x42, 0x86], 1);
+        body.extend(ebml_uint(&[0x42, 0xF7], 1));
+        body.extend(ebml_uint(&[0x42, 0xF2], 4));
+        body.extend(ebml_uint(&[0x42, 0xF3], 8));
+        body.extend(ebml_string(&[0x42, 0x82], "matroska"));
+        body.extend(ebml_uint(&[0x42, 0x87], 4));
+        body.extend(ebml_uint(&[0x42, 0x85], 2));
+        body
+    });
+    let mut info_body = ebml_uint(&[0x2A, 0xD7, 0xB1], layout.timestamp_scale);
+    info_body.extend(ebml_string(&[0x7B, 0xA9], info_title));
+    info_body.extend(ebml_string(&[0x4D, 0x80], "test"));
+    info_body.extend(ebml_string(&[0x57, 0x41], "test"));
+    info_body.extend(ebml_float(&[0x44, 0x89], 6000.0));
+    let info = ebml(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+    let mut track_body = ebml_uint(&[0xD7], 1);
+    track_body.extend(ebml_uint(&[0x73, 0xC5], 1));
+    track_body.extend(ebml_uint(&[0x83], 2));
+    track_body.extend(ebml_string(&[0x86], "A_PCM/INT/LIT"));
+    track_body.extend(ebml_uint(&[0x23, 0xE3, 0x83], 1_000_000));
+    let mut audio_body = ebml_float(&[0xB5], 1000.0);
+    audio_body.extend(ebml_uint(&[0x9F], 1));
+    audio_body.extend(ebml_uint(&[0x62, 0x64], 16));
+    track_body.extend(ebml(&[0xE1], &audio_body));
+    let tracks = ebml(&[0x16, 0x54, 0xAE, 0x6B], &ebml(&[0xAE], &track_body));
+
+    let mut cluster_body = ebml_uint(&[0xE7], 0);
+    let mut block_payload: Vec<u8> = vec![0x81, 0, 0, 0x80];
+    block_payload.extend_from_slice(&frame_bytes);
+    cluster_body.extend(ebml(&[0xA3], &block_payload));
+    let cluster = ebml(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+    let mut segment_body = info;
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(tags);
+    segment_body.extend_from_slice(&cluster);
+    header.extend(ebml(&[0x18, 0x53, 0x80, 0x67], &segment_body));
+    header
+}
+
+fn title_values(reader: &mut MkvReader<'_>) -> Vec<String> {
+    let mut values = Vec::new();
+    loop {
+        let mut metadata = reader.metadata();
+        if let Some(revision) = metadata.current() {
+            for tag in &revision.media.tags {
+                if raw_is_title(&tag.raw.key) {
+                    if let RawValue::String(value) = &tag.raw.value {
+                        values.push(value.to_string());
+                    }
+                }
+            }
+            for track in &revision.per_track {
+                for tag in &track.metadata.tags {
+                    if raw_is_title(&tag.raw.key) {
+                        if let RawValue::String(value) = &tag.raw.value {
+                            values.push(value.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if metadata.is_latest() {
+            break;
+        }
+        metadata.pop();
+    }
+    values
+}
+
+fn raw_is_title(key: &str) -> bool {
+    // A TITLE tag at the whole-file level, or at track level.
+    if key == "TITLE" {
+        return true;
+    }
+    if let Some((target, _)) = key.split_once('@') {
+        return target == "TRACK" || target == "SONG";
+    }
+    false
+}
+
+#[test]
+fn mkv_info_title_alone_is_handed_on() {
+    let file = build_with_title_and_tags("Info Title", &[]);
+    let mut reader = open_bytes(&file);
+    assert_eq!(title_values(&mut reader), vec!["Info Title".to_string()]);
+}
+
+#[test]
+fn mkv_info_title_adds_nothing_when_a_title_tag_names_the_file() {
+    let tags = title_extra("Tag Title");
+    let file = build_with_title_and_tags("Info Title", &tags);
+    let mut reader = open_bytes(&file);
+    assert_eq!(title_values(&mut reader), vec!["Tag Title".to_string()]);
+}
+
+fn track_uid_extra(target_value: u64, title: &str) -> Vec<u8> {
+    let mut simple = ebml_string(&[0x45, 0xa3], "TITLE");
+    simple.extend(ebml_string(&[0x44, 0x87], title));
+    let simple = ebml(&[0x67, 0xc8], &simple);
+
+    let mut targets_body = ebml_uint(&[0x68, 0xca], target_value);
+    targets_body.extend(ebml_uint(&[0x63, 0xc5], 1));
+    let targets = ebml(&[0x63, 0xc0], &targets_body);
+
+    let mut tag_body = targets;
+    tag_body.extend(simple);
+    ebml(&[0x12, 0x54, 0xc3, 0x67], &ebml(&[0x73, 0x73], &tag_body))
+}
+
+#[test]
+fn mkv_info_title_adds_nothing_when_a_track_title_tag_names_the_track() {
+    let tags = track_uid_extra(30, "Track Tag Title");
+    let file = build_with_title_and_tags("Info Title", &tags);
+    let mut reader = open_bytes(&file);
+    assert_eq!(title_values(&mut reader), vec!["Track Tag Title".to_string()]);
+}
+
+#[test]
+fn mkv_empty_info_title_is_none() {
+    let file = build_with_title_and_tags("", &[]);
+    let mut reader = open_bytes(&file);
+    assert!(title_values(&mut reader).is_empty());
 }

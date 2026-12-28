@@ -14,7 +14,7 @@ use symphonia_core::formats::prelude::*;
 use symphonia_core::formats::probe::{ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia_core::formats::well_known::FORMAT_ID_MKV;
 use symphonia_core::io::*;
-use symphonia_core::meta::{Metadata, MetadataLog};
+use symphonia_core::meta::{Metadata, MetadataLog, MetadataRevision, RawValue, Tag};
 use symphonia_core::support_format;
 use symphonia_core::units::TimeBase;
 
@@ -80,6 +80,25 @@ fn content_encoding_unsupported(encodings: &[ContentEncodingElement]) -> Option<
     }
 
     None
+}
+
+fn revision_has_title(revision: &MetadataRevision) -> bool {
+    fn tags_have_title(tags: &[Tag]) -> bool {
+        tags.iter().any(|tag| {
+            let RawValue::String(value) = &tag.raw.value
+            else {
+                return false;
+            };
+            if value.is_empty() {
+                return false;
+            }
+            let (target, name) = tag.raw.key.split_once('@').unwrap_or(("", tag.raw.key.as_str()));
+            name == "TITLE" && target != "CHAPTER"
+        })
+    }
+
+    tags_have_title(&revision.media.tags)
+        || revision.per_track.iter().any(|track| tags_have_title(&track.metadata.tags))
 }
 
 /// Matroska (MKV) and WebM demultiplexer.
@@ -310,8 +329,20 @@ impl<'s> MkvReader<'s> {
         // Post-process all tag elements into metadata revisions, while also collecting per-target
         // tags.
         let is_video = segment_tracks.tracks.as_ref().iter().any(|t| t.video.is_some());
+        let mut tag_revisions = Vec::new();
         for tag in tags {
-            metadata.push(tag.into_metadata(&mut per_target_tags, is_video));
+            tag_revisions.push(tag.into_metadata(&mut per_target_tags, is_video));
+        }
+
+        // A title in the Info element is handed on as a tag unless the Tags already name a title
+        // of the whole file or of a track.
+        if !tag_revisions.iter().any(revision_has_title) {
+            if let Some(revision) = info.title_metadata() {
+                metadata.push(revision);
+            }
+        }
+        for revision in tag_revisions {
+            metadata.push(revision);
         }
 
         // Post-process chapters element.
