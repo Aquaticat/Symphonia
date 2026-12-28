@@ -120,6 +120,29 @@ fn block_bytes(relative_ms: i16, laces: usize, frame_bytes: &[u8]) -> Vec<u8> {
     block_bytes_for(1, relative_ms, laces, frame_bytes)
 }
 
+/// Builds one BlockGroup without a BlockDuration for `track_num`.
+fn block_group_bytes_for(
+    track_num: u8,
+    relative_ms: i16,
+    laces: usize,
+    frame_bytes: &[u8],
+) -> Vec<u8> {
+    let mut payload: Vec<u8> = vec![0x80 | track_num];
+    payload.extend_from_slice(&relative_ms.to_be_bytes());
+    if laces == 1 {
+        payload.push(0x80);
+    }
+    else {
+        payload.push(0x84);
+        payload.push((laces - 1) as u8);
+    }
+    for _ in 0..laces {
+        payload.extend_from_slice(frame_bytes);
+    }
+    let block = ebml(&[0xA1], &payload);
+    ebml(&[0xA0], &block)
+}
+
 /// Builds the Cues element with one point for each cluster, or nothing when the file has none.
 /// `first_cluster` is the place in the segment where the first cluster starts.
 fn cues_element(
@@ -162,10 +185,42 @@ fn build_two_tracks(layout: Layout, offset: i16) -> InventedFile {
     build_full(layout, &[], Some(offset))
 }
 
+/// Builds an invented Matroska file whose blocks are BlockGroups without a BlockDuration.
+fn build_block_groups(layout: Layout) -> InventedFile {
+    build_full_style(layout, &[], None, true)
+}
+
 /// Builds an invented Matroska file with extra elements and an optional second track.
 fn build_full(layout: Layout, extra: &[u8], second_offset: Option<i16>) -> InventedFile {
+    build_full_style(layout, extra, second_offset, false)
+}
+
+/// Builds an invented Matroska file with a second track whose frames have `second_scale` times the bytes.
+fn build_two_tracks_large(layout: Layout, offset: i16, second_scale: usize) -> InventedFile {
+    build_full_scaled(layout, &[], Some(offset), false, second_scale)
+}
+
+/// Builds an invented Matroska file with extra elements, an optional second track, and a block style.
+fn build_full_style(
+    layout: Layout,
+    extra: &[u8],
+    second_offset: Option<i16>,
+    groups: bool,
+) -> InventedFile {
+    build_full_scaled(layout, extra, second_offset, groups, 1)
+}
+
+/// Builds an invented Matroska file with a possibly larger frame on the second track.
+fn build_full_scaled(
+    layout: Layout,
+    extra: &[u8],
+    second_offset: Option<i16>,
+    groups: bool,
+    second_scale: usize,
+) -> InventedFile {
     let frame_bytes: Vec<u8> =
         vec![0_u8; (layout.rate as usize / 100) * usize::from(layout.channels) * 2];
+    let second_frame_bytes: Vec<u8> = vec![0_u8; frame_bytes.len() * second_scale];
     let blocks_per_cluster = 100 / layout.laces;
     let mut header = ebml(&[0x1A, 0x45, 0xDF, 0xA3], &{
         let mut body = ebml_uint(&[0x42, 0x86], 1);
@@ -208,13 +263,19 @@ fn build_full(layout: Layout, extra: &[u8], second_offset: Option<i16>) -> Inven
         let mut cluster_body = timestamp;
         for block_index in 0..blocks_per_cluster {
             let relative = (block_index * 10 * layout.laces) as i16;
-            cluster_body.extend(block_bytes(relative, layout.laces, &frame_bytes));
+            let block = if groups {
+                block_group_bytes_for(1, relative, layout.laces, &frame_bytes)
+            }
+            else {
+                block_bytes(relative, layout.laces, &frame_bytes)
+            };
+            cluster_body.extend(block);
             if let Some(offset) = second_offset {
                 cluster_body.extend(block_bytes_for(
                     2,
                     relative + offset,
                     layout.laces,
-                    &frame_bytes,
+                    &second_frame_bytes,
                 ));
             }
         }
@@ -702,6 +763,35 @@ fn a_second_track_further_on_does_not_cloud_the_decision() {
     );
 }
 
+#[test]
+fn a_seek_near_the_end_holds_only_frames_between_sound_frames() {
+    let layout = Layout {
+        clusters: 32,
+        cues: Cues::None,
+        laces: 1,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let frames_in_two_clusters = 2 * 2 * 100;
+    for with_default_duration in [false, true] {
+        let mut file = build_two_tracks_large(layout, 500, 32).bytes;
+        if !with_default_duration {
+            file = without_default_duration(file);
+        }
+        let mut reader = open_bytes(&file);
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(31_495), track_id: 1 })
+            .expect("the seek lands");
+        assert_eq!(landed.actual_ts.get(), 31_490);
+        let held = reader.held_frames_peak();
+        assert!(
+            held < frames_in_two_clusters,
+            "held {held} frames with default duration {with_default_duration}, for {frames_in_two_clusters} in two clusters"
+        );
+    }
+}
+
 fn vint_len(first: u8) -> usize {
     let mut mask = 0x80u8;
     let mut len = 1;
@@ -815,6 +905,150 @@ fn void_first_n(bytes: &mut [u8], id: &[u8], count: usize) {
 
 fn sound_layout(cues: Cues) -> Layout {
     Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1, timestamp_scale: 1_000_000 }
+}
+
+fn without_default_duration(mut bytes: Vec<u8>) -> Vec<u8> {
+    void_all(&mut bytes, &[0x23, 0xE3, 0x83]);
+    bytes
+}
+
+fn seek_and_read_without_duration(reader: &mut MkvReader<'_>, place: i64, landed: i64) {
+    let result = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(place), track_id: 1 })
+        .expect("the seek lands");
+    assert_eq!(result.actual_ts.get(), landed, "landed at {} for {place}", result.actual_ts.get());
+    assert!(landed <= place, "landed at {landed} after {place}");
+    let packet = reader.next_packet().expect("a packet").expect("a packet");
+    assert_eq!(packet.track_id, 1);
+    assert_eq!(packet.pts.get(), landed);
+    assert_eq!(packet.dur.get(), 0, "a durationless frame keeps its zero duration");
+}
+
+#[test]
+fn simple_blocks_without_duration_land_at_or_before_the_place() {
+    let file = without_default_duration(build(sound_layout(Cues::None)).bytes);
+    for (place, landed) in [(5, 0), (505, 500), (510, 510), (5995, 5990), (6000, 5990)] {
+        let mut reader = open_bytes(&file);
+        seek_and_read_without_duration(&mut reader, place, landed);
+    }
+    let mut reader = open_bytes(&file);
+    let refused = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(6001), track_id: 1 });
+    assert!(
+        matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
+        "a place after the known end answered {refused:?}"
+    );
+}
+
+#[test]
+fn laced_blocks_without_duration_land_at_or_before_the_place() {
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::None,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let file = without_default_duration(build(layout).bytes);
+    for (place, landed) in [(5, 0), (45, 40), (505, 480), (5995, 5960)] {
+        let mut reader = open_bytes(&file);
+        seek_and_read_without_duration(&mut reader, place, landed);
+    }
+}
+
+#[test]
+fn block_groups_without_duration_land_at_or_before_the_place() {
+    let file = without_default_duration(build_block_groups(sound_layout(Cues::None)).bytes);
+    for (place, landed) in [(5, 0), (505, 500), (510, 510), (5995, 5990)] {
+        let mut reader = open_bytes(&file);
+        seek_and_read_without_duration(&mut reader, place, landed);
+    }
+}
+
+#[test]
+fn blocks_without_duration_seek_with_and_without_cues() {
+    for cues in [Cues::None, Cues::WithoutRelative, Cues::WithRelative] {
+        let mut layout = sound_layout(cues);
+        layout.clusters = 4;
+        let file = without_default_duration(build(layout).bytes);
+        for (place, landed) in [(5, 0), (2505, 2500), (2510, 2510), (3995, 3990)] {
+            let mut reader = open_bytes(&file);
+            seek_and_read_without_duration(&mut reader, place, landed);
+        }
+    }
+}
+
+#[test]
+fn two_tracks_without_duration_do_not_confuse_the_seek() {
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::None,
+        laces: 1,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let file = without_default_duration(build_two_tracks(layout, 500).bytes);
+    let mut reader = open_bytes(&file);
+    seek_and_read_without_duration(&mut reader, 2505, 2500);
+    let other = reader.next_packet().expect("a packet").expect("a packet");
+    assert_eq!(other.track_id, 2, "the other track's queued frame was lost");
+    assert_eq!(other.pts.get(), 3000);
+}
+
+#[test]
+fn a_refused_seek_without_duration_keeps_everything() {
+    let layout = Layout {
+        clusters: 6,
+        cues: Cues::None,
+        laces: 4,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    };
+    let file = without_default_duration(build(layout).bytes);
+    let mut reader = open_bytes(&file);
+    read_until(&mut reader, 2440);
+    seek_and_read_without_duration(&mut reader, 2445, 2440);
+    let refused = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 });
+    assert!(
+        matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
+        "a place after the end answered {refused:?}"
+    );
+    for _ in 0..4 {
+        let packet = reader.next_packet().expect("a packet").expect("a packet");
+        assert_eq!(packet.pts.get(), 2480, "the refused seek lost the queued frame");
+        assert_eq!(packet.dur.get(), 0);
+    }
+    let next = reader.next_packet().expect("a packet").expect("a packet");
+    assert_eq!(next.pts.get(), 2520);
+}
+
+#[test]
+fn blocks_without_duration_seek_in_an_unknown_size_segment() {
+    let mut bytes = build(sound_layout_unknown(4)).bytes;
+    void_all(&mut bytes, &[0x23, 0xE3, 0x83]);
+    patch_size_unknown(&mut bytes, &[0x18, 0x53, 0x80, 0x67]);
+    let mut reader = open_bytes(&bytes);
+    drain(&mut reader);
+    seek_and_read_without_duration(&mut reader, 3995, 3990);
+    let refused = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 });
+    assert!(
+        matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
+        "a place after the end answered {refused:?}"
+    );
+    assert!(reader.next_packet().expect("the end repeats").is_none());
+}
+
+#[test]
+fn blocks_without_duration_and_unknown_end_land_on_the_last_frame() {
+    let mut bytes = without_default_duration(build(sound_layout(Cues::None)).bytes);
+    void_all(&mut bytes, &[0x44, 0x89]);
+    let mut reader = open_bytes(&bytes);
+    seek_and_read_without_duration(&mut reader, 7000, 5990);
 }
 
 fn opens_and_sounds(bytes: &[u8]) {

@@ -123,6 +123,8 @@ pub struct MkvReader<'s> {
     start_cluster: Option<ClusterState>,
     /// Whether the Segment element has an unknown size.
     unknown_size_segment: bool,
+    #[cfg(test)]
+    frames_held_peak: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -131,6 +133,13 @@ struct FrameSpan {
     start: SignedTrackTicks,
     /// The frame's end timestamp, unless it overflows.
     end: Option<SignedTrackTicks>,
+}
+
+enum HeldFrame {
+    /// A frame still in the old queue, at `index` in it.
+    Old(usize, Timestamp),
+    /// A frame taken from the new queue and held aside.
+    New(Frame, Timestamp),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -473,29 +482,225 @@ impl<'s> MkvReader<'s> {
             start_state,
             start_cluster,
             unknown_size_segment,
+            #[cfg(test)]
+            frames_held_peak: 0,
         })
     }
 
-    fn seek_track_by_ts_forward(&mut self, track_id: u32, ts: Timestamp) -> Result<SeekedTo> {
+    #[cfg(test)]
+    fn note_held_frames(&mut self, held: usize) {
+        let total = self.frames.len() + held;
+        if total > self.frames_held_peak {
+            self.frames_held_peak = total;
+        }
+    }
+
+    #[cfg(test)]
+    fn held_frames_peak(&self) -> usize {
+        self.frames_held_peak
+    }
+
+    fn place_lies_after_end(&self, track_id: u32, ts: Timestamp) -> bool {
+        let Some(duration) = self.media_info.duration
+        else {
+            return false;
+        };
+        let Some(segment_time_base) = self.media_info.time_base
+        else {
+            return false;
+        };
+        let Some(track_time_base) =
+            self.tracks.iter().find(|track| track.id == track_id).and_then(|track| track.time_base)
+        else {
+            return false;
+        };
+        let Some(segment_ts) =
+            SignedTrackTicks::from(ts).try_into_segment_ticks(track_time_base, segment_time_base)
+        else {
+            return false;
+        };
+        segment_ts.get() > duration.get()
+    }
+
+    fn land_on_old_frame(&mut self, old_frames: &mut VecDeque<Frame>, index: usize) {
+        old_frames.drain(..index);
+        old_frames.append(&mut self.frames);
+        std::mem::swap(&mut self.frames, old_frames);
+    }
+
+    fn land_on_old_candidate(&mut self, old_frames: &mut VecDeque<Frame>, index: usize) {
+        let candidate = old_frames.remove(index).expect("the candidate frame is queued");
+        old_frames.drain(..index);
+        old_frames.push_front(candidate);
+        old_frames.append(&mut self.frames);
+        std::mem::swap(&mut self.frames, old_frames);
+    }
+
+    fn seek_track_by_ts_forward(
+        &mut self,
+        track_id: u32,
+        ts: Timestamp,
+        old_frames: &mut VecDeque<Frame>,
+        use_old: bool,
+    ) -> Result<SeekedTo> {
+        let old_len = if use_old { old_frames.len() } else { 0 };
+        let mut old_pos = 0usize;
+        let mut new_pos = 0usize;
+        let mut candidate: Option<HeldFrame> = None;
+        #[cfg(test)]
+        self.note_held_frames(old_frames.len());
+
         loop {
-            // Skip frames from the buffer until the given timestamp.
-            let front = self.frames.front().map(|frame| {
-                let pts = frame.pts.into_ts();
-                let next = pts.checked_add(frame.dur.into_dur());
-                (frame.track_num, pts, next)
-            });
-            if let Some((frame_track, pts, next_frame_pts)) = front {
-                let next_frame_pts =
-                    next_frame_pts.ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
-                if next_frame_pts >= ts && frame_track == track_id {
-                    return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: pts });
+            if let Some(_candidate) = &candidate {
+                if matches!(candidate, Some(HeldFrame::Old(..))) && old_pos < old_len {
+                    let frame = &old_frames[old_pos];
+                    let index = old_pos;
+                    let (frame_track, frame_pts) = (frame.track_num, frame.pts.into_ts());
+                    old_pos += 1;
+                    if frame_track != track_id {
+                        continue;
+                    }
+                    if frame_pts > ts {
+                        let Some(HeldFrame::Old(cand_index, cand_pts)) = candidate.take()
+                        else {
+                            unreachable!();
+                        };
+                        self.land_on_old_candidate(old_frames, cand_index);
+                        return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
+                    }
+                    old_pos = index;
+                    candidate = None;
+                    continue;
+                }
+
+                if new_pos < self.frames.len() {
+                    let frame = &self.frames[new_pos];
+                    let index = new_pos;
+                    let (frame_track, frame_pts) = (frame.track_num, frame.pts.into_ts());
+                    new_pos += 1;
+                    if frame_track != track_id {
+                        continue;
+                    }
+                    if frame_pts > ts {
+                        match candidate.take().expect("a held frame") {
+                            HeldFrame::Old(cand_index, cand_pts) => {
+                                self.land_on_old_candidate(old_frames, cand_index);
+                                return Ok(SeekedTo {
+                                    track_id,
+                                    required_ts: ts,
+                                    actual_ts: cand_pts,
+                                });
+                            }
+                            HeldFrame::New(cand_frame, cand_pts) => {
+                                old_frames.clear();
+                                self.frames.push_front(cand_frame);
+                                return Ok(SeekedTo {
+                                    track_id,
+                                    required_ts: ts,
+                                    actual_ts: cand_pts,
+                                });
+                            }
+                        }
+                    }
+                    candidate = None;
+                    for _ in 0..index {
+                        self.frames.pop_front();
+                    }
+                    new_pos = 0;
+                    continue;
+                }
+
+                if !self.next_element()? {
+                    match candidate.take().expect("a held frame") {
+                        HeldFrame::Old(cand_index, cand_pts) => {
+                            if self.place_lies_after_end(track_id, ts) {
+                                return Err(Error::SeekError(SeekErrorKind::OutOfRange));
+                            }
+                            self.land_on_old_candidate(old_frames, cand_index);
+                            return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
+                        }
+                        HeldFrame::New(cand_frame, cand_pts) => {
+                            if self.place_lies_after_end(track_id, ts) {
+                                return Err(Error::SeekError(SeekErrorKind::OutOfRange));
+                            }
+                            old_frames.clear();
+                            self.frames.push_front(cand_frame);
+                            return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: cand_pts });
+                        }
+                    }
+                }
+                #[cfg(test)]
+                {
+                    let extra = usize::from(matches!(candidate, Some(HeldFrame::New(..))));
+                    self.note_held_frames(old_frames.len() + extra);
+                }
+                continue;
+            }
+
+            if old_pos < old_len {
+                let frame = &old_frames[old_pos];
+                let index = old_pos;
+                let (frame_track, frame_pts, frame_dur) =
+                    (frame.track_num, frame.pts.into_ts(), frame.dur.get());
+                old_pos += 1;
+                if frame_track != track_id {
+                    continue;
+                }
+                if frame_dur == 0 {
+                    if frame_pts <= ts {
+                        candidate = Some(HeldFrame::Old(index, frame_pts));
+                    }
+                    else {
+                        self.land_on_old_frame(old_frames, index);
+                        return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+                    }
+                    continue;
+                }
+                let next = frame_pts
+                    .checked_add(Duration::new(frame_dur))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+                if next >= ts {
+                    self.land_on_old_frame(old_frames, index);
+                    return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+                }
+                continue;
+            }
+
+            if let Some(frame) = self.frames.front() {
+                let (frame_track, frame_pts, frame_dur) =
+                    (frame.track_num, frame.pts.into_ts(), frame.dur.get());
+                if frame_track != track_id {
+                    self.frames.pop_front();
+                    continue;
+                }
+                if frame_dur == 0 {
+                    if frame_pts <= ts {
+                        let frame = self.frames.pop_front().expect("a front frame");
+                        candidate = Some(HeldFrame::New(frame, frame_pts));
+                        new_pos = 0;
+                    }
+                    else {
+                        old_frames.clear();
+                        return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
+                    }
+                    continue;
+                }
+                let next = frame_pts
+                    .checked_add(Duration::new(frame_dur))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
+                if next >= ts {
+                    old_frames.clear();
+                    return Ok(SeekedTo { track_id, required_ts: ts, actual_ts: frame_pts });
                 }
                 self.frames.pop_front();
+                continue;
             }
-            else if !self.next_element()? {
-                // There are no more elements.
+
+            if !self.next_element()? {
                 return Err(Error::SeekError(SeekErrorKind::OutOfRange));
             }
+            #[cfg(test)]
+            self.note_held_frames(old_frames.len());
         }
     }
 
@@ -613,40 +818,49 @@ impl<'s> MkvReader<'s> {
 
         if cue_led {
             self.last_frames.clear();
+            return self.seek_track_by_ts_forward(id, ts, old_frames, false);
         }
-        else {
-            let mut from_queue = None;
-            for (index, frame) in old_frames.iter().enumerate() {
-                if frame.track_num != id {
-                    continue;
-                }
-                let end = frame.pts.checked_add_unsigned(frame.dur);
-                if frame.pts <= place && end.is_none_or(|end| end >= place) {
-                    from_queue = Some((index, frame.pts.into_ts()));
-                    break;
-                }
-            }
-            if let Some((index, actual_ts)) = from_queue {
-                for _ in 0..index {
-                    old_frames.pop_front();
-                }
-                self.frames = std::mem::take(old_frames);
-                return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts });
-            }
 
-            let can_continue = self
-                .last_frames
-                .get(&id)
-                .is_some_and(|span| span.start < place && span.end.is_some_and(|end| end <= place));
-            if !can_continue {
-                self.iter.restore_state(&self.start_state)?;
-                self.current_cluster = self.start_cluster;
-                self.last_frames.clear();
+        // A frame without a duration lasts until the next frame of its track, so a queued one
+        // at or before the place is scanned with the frames read after it before deciding.
+        let durationless_queued = old_frames
+            .iter()
+            .any(|frame| frame.track_num == id && frame.dur.get() == 0 && frame.pts <= place);
+        if durationless_queued {
+            return self.seek_track_by_ts_forward(id, ts, old_frames, true);
+        }
+
+        let mut from_queue = None;
+        for (index, frame) in old_frames.iter().enumerate() {
+            if frame.track_num != id {
+                continue;
             }
+            let end = frame.pts.checked_add_unsigned(frame.dur);
+            if frame.pts <= place && end.is_none_or(|end| end >= place) {
+                from_queue = Some((index, frame.pts.into_ts()));
+                break;
+            }
+        }
+        if let Some((index, actual_ts)) = from_queue {
+            for _ in 0..index {
+                old_frames.pop_front();
+            }
+            self.frames = std::mem::take(old_frames);
+            return Ok(SeekedTo { track_id: id, required_ts: ts, actual_ts });
+        }
+
+        let can_continue = self
+            .last_frames
+            .get(&id)
+            .is_some_and(|span| span.start < place && span.end.is_some_and(|end| end <= place));
+        if !can_continue {
+            self.iter.restore_state(&self.start_state)?;
+            self.current_cluster = self.start_cluster;
+            self.last_frames.clear();
         }
 
         // Seek to exact block.
-        self.seek_track_by_ts_forward(id, ts)
+        self.seek_track_by_ts_forward(id, ts, old_frames, false)
     }
 
     /// Ends iteration at the end of an unknown-size Segment once the first cluster was seen.
@@ -754,10 +968,13 @@ impl<'s> MkvReader<'s> {
                         let last_new = self.frames.len();
                         for index in first_new..last_new {
                             let frame = &self.frames[index];
-                            let span = FrameSpan {
-                                start: frame.pts,
-                                end: frame.pts.checked_add_unsigned(frame.dur),
+                            let end = if frame.dur.get() == 0 {
+                                None
+                            }
+                            else {
+                                frame.pts.checked_add_unsigned(frame.dur)
                             };
+                            let span = FrameSpan { start: frame.pts, end };
                             let track_num = frame.track_num;
                             self.last_frames.insert(track_num, span);
                         }
