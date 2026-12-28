@@ -638,3 +638,11 @@ fn mkv_seek_without_id_opens_and_sounds() {
     let file = build_with_extra(sound_layout(Cues::None), &seek_head).bytes;
     opens_and_sounds(&file);
 }
+
+#[test]
+fn mkv_seek_without_position_opens_and_sounds() {
+    let seek_body = ebml(&[0x53, 0xab], &[0x15, 0x49, 0xa9, 0x66]);
+    let seek_head = ebml(&[0x11, 0x4d, 0x9b, 0x74], &ebml(&[0x4d, 0xbb], &seek_body));
+    let file = build_with_extra(sound_layout(Cues::None), &seek_head).bytes;
+    opens_and_sounds(&file);
+}

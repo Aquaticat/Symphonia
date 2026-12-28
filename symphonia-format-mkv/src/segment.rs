@@ -923,7 +923,7 @@ impl EbmlElement<MkvSchema> for SeekHeadElement {
 #[derive(Debug)]
 pub(crate) struct SeekElement {
     pub(crate) id: Option<u64>,
-    pub(crate) position: u64,
+    pub(crate) position: Option<u64>,
 }
 
 impl EbmlElement<MkvSchema> for SeekElement {
@@ -963,12 +963,11 @@ impl EbmlElement<MkvSchema> for SeekElement {
         if seek_id.is_none() {
             log::warn!("missing seek track id, skipping seek entry");
         }
+        else if seek_position.is_none() {
+            log::warn!("missing seek track position, skipping seek entry");
+        }
 
-        Ok(Self {
-            id: seek_id,
-            position: seek_position
-                .ok_or(EbmlError::ElementError("mkv: missing seek track position"))?,
-        })
+        Ok(Self { id: seek_id, position: seek_position })
     }
 }
 

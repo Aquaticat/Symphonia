@@ -152,14 +152,14 @@ impl<'s> MkvReader<'s> {
                 MkvElement::SeekHead => {
                     let seek_head = it.read_master_element::<SeekHeadElement>()?;
                     for element in seek_head.seeks.into_vec() {
-                        let Some(id) = element.id else {
+                        let (Some(id), Some(position)) = (element.id, element.position) else {
                             continue;
                         };
                         let element_type = match it.schema().get_element_info(id as u32) {
                             Some(info) => info.element_type(),
                             None => continue,
                         };
-                        seek_positions.push((element_type, element.position));
+                        seek_positions.push((element_type, position));
                     }
                 }
                 MkvElement::Tracks => {
