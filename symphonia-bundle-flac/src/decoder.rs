@@ -432,11 +432,13 @@ impl FlacSample for i64 {
     }
 
     fn wrapping_add_i64(self, rhs: i64) -> Self {
-        self.wrapping_add(rhs)
+        let sample = self.wrapping_add(rhs);
+        sign_extend_leq64_to_i64(sample as u64, 33)
     }
 
     fn add_prediction(&mut self, predicted: i64, shift: u32) {
-        *self += predicted >> shift;
+        let sample = (*self).wrapping_add(predicted >> shift);
+        *self = sign_extend_leq64_to_i64(sample as u64, 33);
     }
 }
 
