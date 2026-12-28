@@ -108,7 +108,7 @@ impl<'s> MkvReader<'s> {
         let mut attachments = None;
         let mut chapters = None;
 
-        while let Ok(Some(header)) = it.next_header() {
+        while let Ok(Some(header)) = it.next_header_resyncing() {
             match header.element_type() {
                 MkvElement::SeekHead => {
                     let seek_head = it.read_master_element::<SeekHeadElement>()?;
@@ -773,6 +773,15 @@ mod tests {
         file
     }
 
+    fn file_with_junk_after_unknown_size_segment() -> Vec<u8> {
+        let mut file = ebml_header();
+        file.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]);
+        file.extend_from_slice(&vec![0x0a; 134]);
+        file.extend_from_slice(&info_with_apps());
+        file.extend_from_slice(&tracks(None));
+        file
+    }
+
     fn read_mkv(bytes: Vec<u8>) -> Result<MkvReader<'static>> {
         let mss = MediaSourceStream::new(
             Box::new(Cursor::new(bytes)),
@@ -796,5 +805,11 @@ mod tests {
     fn mkv_chapter_edition_without_uid_opens() {
         let reader = read_mkv(file_with_chapters(chapters_without_uid())).unwrap();
         assert_eq!(reader.chapters().unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn mkv_with_junk_after_unknown_size_segment_opens() {
+        let reader = read_mkv(file_with_junk_after_unknown_size_segment()).unwrap();
+        assert_eq!(reader.tracks().len(), 1);
     }
 }

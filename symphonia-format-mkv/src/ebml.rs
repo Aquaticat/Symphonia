@@ -60,6 +60,9 @@ impl From<std::io::Error> for EbmlError {
 
 pub type Result<T> = std::result::Result<T, EbmlError>;
 
+/// Maximum number of bytes searched when resynchronising to the next known element.
+const RESYNC_MAX_BYTES: u64 = 1_048_576;
+
 /// A super-trait of `ReadBytes` and `SeekBuffered` that all readers of `EbmlIterator` must
 /// implement.
 pub(crate) trait ReadEbml: ReadBytes + SeekBuffered {}
@@ -506,8 +509,16 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         // Get the current depth in the EBML document.
         let depth = self.depth();
 
-        // Read an EBML element header.
-        let header = EbmlElementHeader::read(&mut self.reader, depth, &self.schema)?;
+        // Read an EBML element header. If reading fails, return to the start of the invalid
+        // header so a resync can scan from there.
+        let header_pos = self.reader.pos();
+        let header = match EbmlElementHeader::read(&mut self.reader, depth, &self.schema) {
+            Ok(header) => header,
+            Err(err) => {
+                self.reader.seek_buffered(header_pos);
+                return Err(err);
+            }
+        };
 
         // let indent = 2 * header.depth as usize;
         // log::trace!(
@@ -580,6 +591,72 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         // Element is valid for the current parent and depth of the iterator. Return it.
         self.current = Some(header);
         Ok(self.current.as_ref())
+    }
+
+    /// Read the header of the next element, resynchronising past invalid EBML data.
+    ///
+    /// The resync searches forward for the next known element valid in the current parent, one
+    /// byte at a time, and stops after `RESYNC_MAX_BYTES` bytes or at the end of the parent.
+    pub(crate) fn next_header_resyncing(&mut self) -> Result<Option<&EbmlElementHeader<S>>> {
+        match self.next_header() {
+            Ok(header) => Ok(header),
+            Err(err)
+                if matches!(
+                    err,
+                    EbmlError::InvalidEbmlElementIdLength
+                        | EbmlError::InvalidEbmlDataLength
+                        | EbmlError::UnexpectedElement
+                ) =>
+            {
+                log::warn!("resyncing after EBML error: {err:?}");
+                self.resync()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn resync(&mut self) -> Result<Option<&EbmlElementHeader<S>>> {
+        let depth = self.depth();
+        let parent_id = self.stack.last().map(|parent| parent.id).unwrap_or(0);
+        let parent_end = self.stack.last().and_then(|parent| parent.end());
+        let end = match (parent_end, self.len) {
+            (Some(parent_end), Some(len)) => Some(parent_end.min(len)),
+            (Some(parent_end), None) => Some(parent_end),
+            (None, len) => len,
+        };
+        let start = self.reader.pos();
+        let limit = end.map_or(start.saturating_add(RESYNC_MAX_BYTES), |end| {
+            end.min(start.saturating_add(RESYNC_MAX_BYTES))
+        });
+
+        let mut pos = start;
+        while pos < limit {
+            self.reader.seek_buffered(pos);
+            match EbmlElementHeader::read(&mut self.reader, depth, &self.schema) {
+                Ok(header) => {
+                    let fits_parent = parent_end
+                        .map(|parent_end| {
+                            header.end().map_or(true, |end| end <= parent_end)
+                        })
+                        .unwrap_or(true);
+                    if fits_parent && header.is_valid(parent_id) == Some(true) {
+                        self.current = Some(header);
+                        return Ok(self.current.as_ref());
+                    }
+                }
+                Err(EbmlError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(EbmlError::IoError(err)) => return Err(EbmlError::IoError(err)),
+                Err(_) => {}
+            }
+            pos += 1;
+        }
+
+        self.current = None;
+        Ok(None)
     }
 
     /// Read the contents of the current element if it is a master element.
