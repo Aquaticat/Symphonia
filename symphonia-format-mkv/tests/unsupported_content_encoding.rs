@@ -93,10 +93,7 @@ fn verify_unsupported_track_is_refused_but_file_opens() {
     let subtitle = track(2, 17, "S_TEXT/UTF8", &content_encoding(0));
     let sound_block = block(1, &[0xaa, 0xbb]);
     let subtitle_block = block(2, &[0xde, 0xad]);
-    let file = mkv_file(
-        &[sound, subtitle],
-        &[subtitle_block.clone(), sound_block],
-    );
+    let file = mkv_file(&[sound, subtitle], &[subtitle_block.clone(), sound_block]);
     let mut reader = open(file).expect("file opens with a refused subtitle track");
     assert_eq!(reader.tracks().len(), 2);
     assert!(reader.tracks()[0].codec_params.is_some());

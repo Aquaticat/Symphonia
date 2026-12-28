@@ -25,9 +25,9 @@ use crate::ebml::{EbmlElementInfo, EbmlError, EbmlIterator, EbmlSchema, ReadEbml
 use crate::lacing::{Frame, extract_frames};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::segment::{
-    AttachmentsElement, BlockGroupElement, ChaptersElement, CuesElement, EbmlHeaderElement,
-    InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement, SegmentTicks,
-    ContentEncodingElement, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
+    AttachmentsElement, BlockGroupElement, ChaptersElement, ContentEncodingElement, CuesElement,
+    EbmlHeaderElement, InfoElement, MatroskaTicks, NonZeroMatroskaTicks, SeekHeadElement,
+    SegmentTicks, SignedTrackTicks, TagsElement, TargetTagsMap, TracksElement,
     content_encoding_prefix,
 };
 
@@ -53,15 +53,14 @@ pub struct TrackState {
     pub(crate) is_opus: bool,
 }
 
-fn content_encoding_unsupported(
-    encodings: &[ContentEncodingElement],
-) -> Option<&'static str> {
+fn content_encoding_unsupported(encodings: &[ContentEncodingElement]) -> Option<&'static str> {
     for encoding in encodings {
         if encoding.encoding_type != 0 {
             return Some("mkv: encrypted content encoding is not supported");
         }
 
-        let Some(compression) = &encoding.compression else {
+        let Some(compression) = &encoding.compression
+        else {
             return Some("mkv: content encoding without compression is not supported");
         };
 
@@ -377,8 +376,8 @@ impl<'s> MkvReader<'s> {
 
             if is_opus && track.codec_delay.get() > 0 {
                 // Opus always runs at 48 kHz, and Track::delay is in decoded frames.
-                let delay = (u128::from(track.codec_delay.get()) * 48_000 + 500_000_000)
-                    / 1_000_000_000;
+                let delay =
+                    (u128::from(track.codec_delay.get()) * 48_000 + 500_000_000) / 1_000_000_000;
                 tr.with_delay(u32::try_from(delay).unwrap_or(u32::MAX));
             }
 

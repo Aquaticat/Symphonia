@@ -88,20 +88,14 @@ fn open(data: Vec<u8>) -> Result<MkvReader<'static>, Error> {
 
 #[test]
 fn verify_opus_codec_delay_sets_track_delay() {
-    let file = mkv_file(
-        &opus_track(Some(6_500_000)),
-        &block_group(None, None),
-    );
+    let file = mkv_file(&opus_track(Some(6_500_000)), &block_group(None, None));
     let reader = open(file).expect("valid opus file");
     assert_eq!(reader.tracks()[0].delay, Some(312));
 }
 
 #[test]
 fn verify_opus_discard_padding_trims_last_packet() {
-    let file = mkv_file(
-        &opus_track(None),
-        &block_group(Some(6), Some(14_000_000)),
-    );
+    let file = mkv_file(&opus_track(None), &block_group(Some(6), Some(14_000_000)));
     let mut reader = open(file).expect("valid opus file");
     let packet = reader.next_packet().expect("packet").expect("some packet");
     assert_eq!(packet.dur.get(), 6);
