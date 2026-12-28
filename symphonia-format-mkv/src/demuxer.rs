@@ -703,7 +703,7 @@ mod tests {
     use std::io::Cursor;
 
     use symphonia_core::errors::Result;
-    use symphonia_core::formats::{FormatOptions, FormatReader};
+    use symphonia_core::formats::{FormatOptions, FormatReader, TrackFlags};
     use symphonia_core::io::{MediaSourceStream, MediaSourceStreamOptions};
 
     use super::MkvReader;
@@ -812,5 +812,25 @@ mod tests {
     fn mkv_with_junk_after_unknown_size_segment_opens() {
         let reader = read_mkv(file_with_junk_after_unknown_size_segment()).unwrap();
         assert_eq!(reader.tracks().len(), 1);
+    }
+
+    fn file_with_track_flag(flag_default: Option<u8>) -> Vec<u8> {
+        let mut segment = info_with_apps();
+        segment.extend_from_slice(&tracks(flag_default));
+        let mut file = ebml_header();
+        file.extend_from_slice(&element(&[0x18, 0x53, 0x80, 0x67], &segment));
+        file
+    }
+
+    #[test]
+    fn mkv_track_without_flag_default_is_default() {
+        let reader = read_mkv(file_with_track_flag(None)).unwrap();
+        assert!(reader.tracks()[0].flags.contains(TrackFlags::DEFAULT));
+
+        let reader = read_mkv(file_with_track_flag(Some(0))).unwrap();
+        assert!(!reader.tracks()[0].flags.contains(TrackFlags::DEFAULT));
+
+        let reader = read_mkv(file_with_track_flag(Some(1))).unwrap();
+        assert!(reader.tracks()[0].flags.contains(TrackFlags::DEFAULT));
     }
 }

@@ -388,6 +388,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut track_timestamp_scale = None;
         let mut seek_pre_roll = None;
         let mut flags = Default::default();
+        let mut is_default = true;
 
         while let Some(child) = it.next_header()? {
             match child.element_type() {
@@ -465,9 +466,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 }
                 MkvElement::FlagDefault => {
                     // Mandatory element. Schema-defined default is 1 (set).
-                    if it.read_u64_default(1)? == 1 {
-                        flags |= TrackFlags::DEFAULT;
-                    }
+                    is_default = it.read_u64_default(1)? == 1;
                 }
                 MkvElement::FlagForced => {
                     // Mandatory element. Schema-defined default is 0 (unset).
@@ -517,6 +516,10 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let codec_delay = codec_delay.unwrap_or(MatroskaTicks(0));
         let track_timestamp_scale = track_timestamp_scale.unwrap_or(1.0);
         let seek_pre_roll = seek_pre_roll.unwrap_or(MatroskaTicks(0));
+
+        if is_default {
+            flags |= TrackFlags::DEFAULT;
+        }
 
         Ok(Self {
             number: number.ok_or(EbmlError::ElementError("mkv: missing track number"))?,
