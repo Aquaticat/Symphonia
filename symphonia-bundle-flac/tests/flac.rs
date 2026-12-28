@@ -59,7 +59,7 @@ impl BitWriter {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -211,9 +211,8 @@ fn stream_info_block(bps: u32, channels: u8, sample_rate: u32) -> Vec<u8> {
 
 fn flac_decoder(bps: u32, channels: u8) -> FlacDecoder {
     let block = stream_info_block(bps, channels, 44_100);
-    let params = AudioCodecParameters::new()
-        .for_codec(CODEC_ID_FLAC)
-        .with_extra_data(block.into_boxed_slice());
+    let mut params = AudioCodecParameters::new();
+    params.for_codec(CODEC_ID_FLAC).with_extra_data(block.into_boxed_slice());
     FlacDecoder::try_new(&params, &AudioDecoderOptions::default()).expect("valid flac decoder")
 }
 
