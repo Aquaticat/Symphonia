@@ -772,7 +772,6 @@ impl From<AtomError> for Error {
 //     )
 // }
 
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -857,6 +856,7 @@ mod tests {
         push_u32(&mut entry, 44100 << 16);
 
         let mut stsd = Vec::new();
+        push_u32(&mut stsd, 0);
         push_u32(&mut stsd, 1);
         stsd.extend_from_slice(&atom(b".mp3", &entry));
 
