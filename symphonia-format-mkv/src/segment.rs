@@ -27,6 +27,11 @@ use crate::schema::{MkvElement, MkvSchema};
 use crate::sub_fields::*;
 use crate::tags::{TagContext, Target, make_raw_tags, map_std_tag};
 
+/// Real files strip a few octets from each frame, typically 3 to about 40. Bound the total
+/// header-stripping prefix so a block with many laced frames cannot multiply a large
+/// file-supplied prefix into an unbounded allocation.
+const MAX_HEADER_REMOVAL_PREFIX: usize = 4096;
+
 const MKV_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_MATROSKA,
     short_name: "mkv",
@@ -528,7 +533,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
         // Restore octets removed from CodecPrivate by header stripping.
         let mut codec_private = codec_private;
         if let Some(private) = codec_private.as_mut() {
-            let prefix = content_encoding_prefix(&content_encodings, 2);
+            let prefix = content_encoding_prefix(&content_encodings, 2)?;
             if !prefix.is_empty() {
                 let mut buf = Vec::with_capacity(prefix.len() + private.len());
                 buf.extend_from_slice(&prefix);
@@ -652,7 +657,14 @@ impl EbmlElement<MkvSchema> for ContentCompressionElement {
                 }
                 MkvElement::ContentCompSettings => {
                     // Non-mandatory element. No schema-defined default.
-                    settings = Some(it.read_binary()?);
+                    let mut buf = [0u8; MAX_HEADER_REMOVAL_PREFIX];
+                    let size = it.read_binary_into(&mut buf).map_err(|err| match err {
+                        EbmlError::BufferTooSmall => {
+                            EbmlError::ElementError("mkv: header removal prefix exceeds limit")
+                        }
+                        err => err,
+                    })?;
+                    settings = Some(buf[..size].to_vec().into_boxed_slice());
                 }
                 other => {
                     log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
@@ -668,8 +680,9 @@ impl EbmlElement<MkvSchema> for ContentCompressionElement {
 pub(crate) fn content_encoding_prefix(
     encodings: &[ContentEncodingElement],
     scope: u64,
-) -> Box<[u8]> {
+) -> Result<Box<[u8]>> {
     let mut parts = Vec::new();
+    let mut prefix_len = 0usize;
 
     for encoding in encodings {
         if encoding.encoding_type != 0 || encoding.scope & scope == 0 {
@@ -679,6 +692,15 @@ pub(crate) fn content_encoding_prefix(
         if let Some(compression) = &encoding.compression {
             if compression.algo == 3 {
                 if let Some(settings) = compression.settings.as_deref() {
+                    prefix_len =
+                        prefix_len.checked_add(settings.len()).ok_or(EbmlError::ElementError(
+                            "mkv: header removal prefix exceeds limit",
+                        ))?;
+                    if prefix_len > MAX_HEADER_REMOVAL_PREFIX {
+                        return Err(EbmlError::ElementError(
+                            "mkv: header removal prefix exceeds limit",
+                        ));
+                    }
                     parts.push((encoding.order, settings));
                 }
             }
@@ -688,12 +710,12 @@ pub(crate) fn content_encoding_prefix(
     // Decoding starts with the highest order, so the lowest order bytes end up first.
     parts.sort_by_key(|(order, _)| *order);
 
-    let mut prefix = Vec::new();
+    let mut prefix = Vec::with_capacity(prefix_len);
     for (_, settings) in parts {
         prefix.extend_from_slice(settings);
     }
 
-    prefix.into_boxed_slice()
+    Ok(prefix.into_boxed_slice())
 }
 
 #[allow(dead_code)]

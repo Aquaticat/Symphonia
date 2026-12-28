@@ -297,7 +297,7 @@ impl<'s> MkvReader<'s> {
                 codec_delay: track.codec_delay,
                 track_time_base,
                 track_timestamp_scale: track.track_timestamp_scale,
-                frame_prefix: content_encoding_prefix(&track.content_encodings, 1),
+                frame_prefix: content_encoding_prefix(&track.content_encodings, 1)?,
             };
 
             // Create the track.
