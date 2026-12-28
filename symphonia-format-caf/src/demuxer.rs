@@ -232,9 +232,16 @@ impl FormatReader for CafReader<'_> {
                 // frame per packet so the duration from start must be converted from frames to
                 // packets by dividing by frames-per-packet. This is lossless since we're aligned
                 // to a multiple of frames-per-packet in all cases.
-                let seek_pos = self.data_start_pos
-                    + u64::from(bytes_per_packet.get()) * dur_from_start.get()
-                        / if is_uncompressed { 1 } else { frames_per_packet };
+                let packets = if is_uncompressed {
+                    dur_from_start.get()
+                }
+                else {
+                    dur_from_start.get() / frames_per_packet
+                };
+                let seek_pos = u64::from(bytes_per_packet.get())
+                    .checked_mul(packets)
+                    .and_then(|offset| self.data_start_pos.checked_add(offset))
+                    .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))?;
 
                 if self.reader.is_seekable() {
                     self.reader.seek(SeekFrom::Start(seek_pos))?;
@@ -582,5 +589,119 @@ impl<'s> CafReader<'s> {
         }
 
         Ok(track)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::errors::{Error, SeekErrorKind};
+    use symphonia_core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+    use symphonia_core::io::MediaSourceStream;
+    use symphonia_core::units::Timestamp;
+
+    use super::CafReader;
+
+    fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = tag.to_vec();
+        out.extend_from_slice(&(body.len() as i64).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn caf_aac(bytes_per_packet: u32, frames_per_packet: u32, data: Option<&[u8]>) -> Vec<u8> {
+        let mut desc = Vec::new();
+        desc.extend_from_slice(&44100.0f64.to_be_bytes());
+        desc.extend_from_slice(b"aac ");
+        desc.extend_from_slice(&2u32.to_be_bytes());
+        desc.extend_from_slice(&bytes_per_packet.to_be_bytes());
+        desc.extend_from_slice(&frames_per_packet.to_be_bytes());
+        desc.extend_from_slice(&1u32.to_be_bytes());
+        desc.extend_from_slice(&16u32.to_be_bytes());
+
+        let mut file = Vec::new();
+        file.extend_from_slice(b"caff");
+        file.extend_from_slice(&1u16.to_be_bytes());
+        file.extend_from_slice(&0u16.to_be_bytes());
+        file.extend_from_slice(&chunk(b"desc", &desc));
+        match data {
+            Some(data) => {
+                let mut body = 0u32.to_be_bytes().to_vec();
+                body.extend_from_slice(data);
+                file.extend_from_slice(&chunk(b"data", &body));
+            }
+            None => {
+                file.extend_from_slice(b"data");
+                file.extend_from_slice(&(-1i64).to_be_bytes());
+                file.extend_from_slice(&0u32.to_be_bytes());
+            }
+        }
+        file
+    }
+
+    fn open_caf(file: Vec<u8>) -> CafReader<'static> {
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        CafReader::try_new(mss, FormatOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn caf_fixed_block_codec_seeks() {
+        let data: Vec<u8> = (0..24u8).map(|i| i.wrapping_mul(31) ^ (i >> 2)).collect();
+        let file = caf_aac(4, 1024, Some(&data));
+        let mut reader = open_caf(file);
+
+        let mut from_start = Vec::new();
+        while let Some(packet) = reader.next_packet().unwrap() {
+            from_start.push((packet.pts.get(), packet.data.to_vec()));
+        }
+        assert_eq!(from_start.len(), 6);
+
+        let place = 2 * 1024 + 500;
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(place), track_id: 0 })
+            .unwrap();
+        assert_eq!(landed.actual_ts.get(), 2048);
+        assert!(landed.actual_ts.get() <= place);
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.pts.get(), landed.actual_ts.get());
+        let expected = from_start
+            .iter()
+            .find(|(pts, _)| *pts == packet.pts.get())
+            .expect("the packet was read from the start");
+        assert_eq!(&packet.data[..], &expected.1[..]);
+
+        let back = 1024 + 100;
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(back), track_id: 0 })
+            .unwrap();
+        assert_eq!(landed.actual_ts.get(), 1024);
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.pts.get(), landed.actual_ts.get());
+        let expected = from_start
+            .iter()
+            .find(|(pts, _)| *pts == packet.pts.get())
+            .expect("the packet was read from the start");
+        assert_eq!(&packet.data[..], &expected.1[..]);
+
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(6144), track_id: 0 })
+            .unwrap();
+        assert_eq!(landed.actual_ts.get(), 6144);
+        assert!(reader.next_packet().unwrap().is_none());
+        let refused = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(6145), track_id: 0 });
+        assert!(matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))));
+    }
+
+    #[test]
+    fn caf_seek_that_overflows_is_refused() {
+        let file = caf_aac(0x1fff_ffff, 2, None);
+        let mut reader = open_caf(file);
+        let refused = reader.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp { ts: Timestamp::new(1 << 40), track_id: 0 },
+        );
+        assert!(matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))));
     }
 }

@@ -1154,6 +1154,19 @@ pub(crate) struct InfoElement {
     writing_app: Box<str>,
 }
 
+impl InfoElement {
+    pub(crate) fn title_metadata(&self) -> Option<MetadataRevision> {
+        let title = self.title.as_deref().filter(|title| !title.is_empty())?;
+        let value = Arc::new(title.to_string());
+        let mut builder = MetadataBuilder::new(MKV_METADATA_INFO);
+        builder.add_tag(Tag::new_std(
+            RawTag::new("TITLE", value.clone()),
+            StandardTag::TrackTitle(value),
+        ));
+        Some(builder.build())
+    }
+}
+
 impl EbmlElement<MkvSchema> for InfoElement {
     const TYPE: MkvElement = MkvElement::Info;
 
