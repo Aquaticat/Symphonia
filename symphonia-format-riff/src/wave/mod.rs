@@ -420,9 +420,8 @@ mod tests {
         }
 
         let packet = reader.next_packet().unwrap().unwrap();
-        assert_eq!(packet.data.len(), 8);
-        assert_eq!(packet.dur.get(), 9);
-        assert_eq!(reader.next_packet().unwrap().unwrap().dur.get(), 9);
+        assert_eq!(packet.data.len(), 16);
+        assert_eq!(packet.dur.get(), 18);
         assert!(reader.next_packet().unwrap().is_none());
     }
 
