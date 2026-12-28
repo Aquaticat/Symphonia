@@ -2166,7 +2166,7 @@ impl EbmlElement<MkvSchema> for EditionDisplayElement {
 
 #[derive(Debug)]
 pub(crate) struct ChapterAtomElement {
-    pub(crate) uid: NonZeroU64,
+    pub(crate) uid: Option<NonZeroU64>,
     #[allow(dead_code)]
     pub(crate) is_enabled: bool,
     pub(crate) is_hidden: bool,
@@ -2237,8 +2237,12 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
             }
         }
 
+        if uid.is_none() {
+            log::warn!("missing chapter uid, keeping chapter without a uid");
+        }
+
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing chapter uid"))?,
+            uid,
             is_enabled,
             is_hidden,
             time_start: time_start
@@ -2253,8 +2257,10 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
 
 impl ChapterAtomElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
-        // Append chapter UID.
-        target_tags.insert(TargetUid::Chapter(self.uid.get()), Default::default());
+        // Append chapter UID, if present.
+        if let Some(uid) = self.uid {
+            target_tags.insert(TargetUid::Chapter(uid.get()), Default::default());
+        }
         // Append chapter UIDs.
         self.chapters.iter().for_each(|chapter| chapter.get_target_uids(target_tags));
     }
@@ -2264,8 +2270,9 @@ impl ChapterAtomElement {
         target_tags: &mut TargetTagsMap,
     ) -> ChapterGroupItem {
         // Take the vector of any tags associated with this chapter, if any.
-        let mut tags = target_tags
-            .remove(&TargetUid::Chapter(self.uid.get()))
+        let mut tags = self
+            .uid
+            .and_then(|uid| target_tags.remove(&TargetUid::Chapter(uid.get())))
             .unwrap_or_else(|| Vec::with_capacity(self.display.len()));
 
         // Chapter title tags.

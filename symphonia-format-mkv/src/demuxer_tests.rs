@@ -742,3 +742,36 @@ fn mkv_attachment_without_data_opens_and_sounds() {
     assert!(reader.attachments().is_empty());
     opens_and_sounds(&file);
 }
+
+fn chapters_extra(body: &[u8]) -> Vec<u8> {
+    ebml(&[0x10, 0x43, 0xa7, 0x70], body)
+}
+
+fn chapter_display(text: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(text) = text {
+        body.extend(ebml_string(&[0x85], text));
+    }
+    ebml(&[0x80], &body)
+}
+
+fn chapter_atom(uid: Option<u64>, start: Option<u64>, display: Vec<u8>) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(uid) = uid {
+        body.extend(ebml_uint(&[0x73, 0xc4], uid));
+    }
+    if let Some(start) = start {
+        body.extend(ebml_uint(&[0x91], start));
+    }
+    body.extend(display);
+    ebml(&[0xb6], &body)
+}
+
+#[test]
+fn mkv_chapter_without_uid_opens_and_sounds() {
+    let atom = chapter_atom(None, Some(0), chapter_display(Some("Invented chapter")));
+    let body = ebml(&[0x45, 0xb9], &atom);
+    let extra = chapters_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
