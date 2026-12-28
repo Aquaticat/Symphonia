@@ -121,9 +121,13 @@ impl WaveFormatChunk {
         len: u32,
         codec: AudioCodecId,
     ) -> Result<FormatData> {
-        if bits_per_sample != 4 {
-            return decode_error("wav: bits per sample for fmt_adpcm must be 4 bits");
-        }
+        // IMA ADPCM is always encoded in 4-bit nibbles. Some files state a different bits per
+        // sample value in the header even though the blocks are 4-bit nibbles.
+        let bits_per_sample = match (codec, bits_per_sample) {
+            (CODEC_ID_ADPCM_IMA_WAV, 3) => 4,
+            (_, 4) => 4,
+            _ => return decode_error("wav: bits per sample for fmt_adpcm must be 4 bits"),
+        };
 
         // WaveFormatEx with extension data length field present and with atleast frames per block data.
         if len < 20 {

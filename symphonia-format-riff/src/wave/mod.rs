@@ -382,6 +382,50 @@ mod tests {
         file
     }
 
+    fn ima_adpcm_wav(bits_per_sample: u16) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&17u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&33192u32.to_le_bytes());
+        fmt.extend_from_slice(&8u16.to_le_bytes());
+        fmt.extend_from_slice(&bits_per_sample.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&[0, 0]);
+        let fmt = riff_chunk(b"fmt ", &fmt);
+
+        let data = riff_chunk(b"data", &[0u8; 16]);
+
+        let body_len = 4 + fmt.len() + data.len();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&(body_len as u32).to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(&fmt);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    #[test]
+    fn wav_ima_adpcm_reads_blocks_with_bits_per_sample_3() {
+        let file = ima_adpcm_wav(3);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let mut reader = WavReader::try_new(mss, FormatOptions::default()).unwrap();
+
+        match &reader.tracks()[0].codec_params {
+            symphonia_core::codecs::CodecParameters::Audio(audio) => {
+                assert_eq!(audio.frames_per_block, Some(9));
+            }
+            _ => panic!("expected audio codec parameters"),
+        }
+
+        let packet = reader.next_packet().unwrap().unwrap();
+        assert_eq!(packet.data.len(), 8);
+        assert_eq!(packet.dur.get(), 9);
+        assert_eq!(reader.next_packet().unwrap().unwrap().dur.get(), 9);
+        assert!(reader.next_packet().unwrap().is_none());
+    }
+
     #[test]
     fn wav_reads_when_riff_length_is_short() {
         let file = pcm_wav(12);
