@@ -1,8 +1,7 @@
 use std::io::Cursor;
 
 use symphonia_core::errors::Error;
-use symphonia_core::formats::FormatReader;
-use symphonia_core::formats::probe::FormatOptions;
+use symphonia_core::formats::{FormatOptions, FormatReader};
 use symphonia_core::io::MediaSourceStream;
 use symphonia_format_mkv::MkvReader;
 
