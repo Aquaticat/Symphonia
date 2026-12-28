@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use symphonia_core::errors::{Error, SeekErrorKind};
 use symphonia_core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia_core::io::{MediaSource, MediaSourceStream};
 use symphonia_core::units::Timestamp;
@@ -313,4 +314,97 @@ fn a_seek_drops_frames_queued_before_it() {
         .expect("the second seek lands");
     assert!(second.actual_ts.get() <= 500, "landed at {}", second.actual_ts.get());
     read_from_place(&mut reader, 500);
+}
+
+/// Reads every packet until the reader answers that nothing is left.
+fn drain(reader: &mut MkvReader<'_>) {
+    while reader.next_packet().expect("a packet or the end").is_some() {}
+}
+
+#[test]
+fn places_land_after_reading_to_the_end() {
+    for cues in [Cues::WithRelative, Cues::WithoutRelative, Cues::None] {
+        let layout = Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1 };
+        let file = build(layout).bytes;
+        let mut reader = open_bytes(&file);
+        drain(&mut reader);
+        for place in [500, 2000, 1990, 5500] {
+            let landed = reader
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::Timestamp { ts: Timestamp::new(place), track_id: 1 },
+                )
+                .expect("the seek after the end lands");
+            assert!(
+                landed.actual_ts.get() <= place,
+                "landed at {} for {place}",
+                landed.actual_ts.get()
+            );
+            read_from_place(&mut reader, place);
+            drain(&mut reader);
+        }
+    }
+}
+
+#[test]
+fn a_place_after_the_end_is_refused_and_seeking_still_works() {
+    for cues in [Cues::WithRelative, Cues::WithoutRelative, Cues::None] {
+        let layout = Layout { clusters: 6, cues, laces: 1, rate: 1000, channels: 1 };
+        let file = build(layout).bytes;
+        let mut reader = open_bytes(&file);
+        drain(&mut reader);
+        let refused = reader.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 },
+        );
+        assert!(
+            matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
+            "a place after the end answered {refused:?}"
+        );
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(500), track_id: 1 })
+            .expect("the seek after a refused place lands");
+        assert!(landed.actual_ts.get() <= 500, "landed at {}", landed.actual_ts.get());
+        read_from_place(&mut reader, 500);
+    }
+}
+
+#[test]
+fn a_laced_block_seeks_back_after_the_end() {
+    let layout =
+        Layout { clusters: 4, cues: Cues::WithRelative, laces: 4, rate: 1000, channels: 1 };
+    let file = build(layout).bytes;
+    let mut reader = open_bytes(&file);
+    drain(&mut reader);
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(1500), track_id: 1 })
+        .expect("the seek after the end lands");
+    assert!(landed.actual_ts.get() <= 1500, "landed at {}", landed.actual_ts.get());
+    read_from_place(&mut reader, 1500);
+}
+
+#[test]
+fn a_middle_seek_with_cues_reads_only_a_few_clusters() {
+    let layout =
+        Layout { clusters: 64, cues: Cues::WithRelative, laces: 1, rate: 48_000, channels: 2 };
+    let invented = build(layout);
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let source = CountedSource {
+        bytes: invented.bytes,
+        position: 0,
+        read_bytes: Arc::clone(&read_bytes),
+    };
+    let mut reader = open(source);
+    drain(&mut reader);
+    read_bytes.store(0, Ordering::Relaxed);
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(32_500), track_id: 1 })
+        .expect("the middle seek after the end lands");
+    assert!(landed.actual_ts.get() <= 32_500, "landed at {}", landed.actual_ts.get());
+    let read = read_bytes.load(Ordering::Relaxed);
+    assert!(
+        read <= 8 * invented.cluster_bytes as u64,
+        "read {read} bytes for a {}-byte cluster",
+        invented.cluster_bytes
+    );
 }
