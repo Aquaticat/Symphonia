@@ -361,7 +361,7 @@ impl std::fmt::Display for SignedTrackTicks {
 #[derive(Debug)]
 pub(crate) struct TrackElement {
     pub(crate) number: NonZeroU64,
-    pub(crate) uid: NonZeroU64,
+    pub(crate) uid: Option<NonZeroU64>,
     pub(crate) lang: String,
     pub(crate) lang_bcp47: Option<String>,
     pub(crate) codec_id: String,
@@ -536,9 +536,13 @@ impl EbmlElement<MkvSchema> for TrackElement {
             flags |= TrackFlags::DEFAULT;
         }
 
+        if uid.is_none() {
+            log::warn!("missing track uid, track gets no tags by uid");
+        }
+
         Ok(Self {
             number: number.ok_or(EbmlError::ElementError("mkv: missing track number"))?,
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing track uid"))?,
+            uid,
             lang,
             lang_bcp47,
             codec_id: codec_id.ok_or(EbmlError::ElementError("mkv: missing codec id"))?,
@@ -918,8 +922,8 @@ impl EbmlElement<MkvSchema> for SeekHeadElement {
 
 #[derive(Debug)]
 pub(crate) struct SeekElement {
-    pub(crate) id: u64,
-    pub(crate) position: u64,
+    pub(crate) id: Option<u64>,
+    pub(crate) position: Option<u64>,
 }
 
 impl EbmlElement<MkvSchema> for SeekElement {
@@ -956,11 +960,14 @@ impl EbmlElement<MkvSchema> for SeekElement {
             }
         }
 
-        Ok(Self {
-            id: seek_id.ok_or(EbmlError::ElementError("mkv: missing seek track id"))?,
-            position: seek_position
-                .ok_or(EbmlError::ElementError("mkv: missing seek track position"))?,
-        })
+        if seek_id.is_none() {
+            log::warn!("missing seek track id, skipping seek entry");
+        }
+        else if seek_position.is_none() {
+            log::warn!("missing seek track position, skipping seek entry");
+        }
+
+        Ok(Self { id: seek_id, position: seek_position })
     }
 }
 
@@ -995,7 +1002,9 @@ impl EbmlElement<MkvSchema> for TracksElement {
 impl TracksElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
         self.tracks.iter().for_each(|track| {
-            target_tags.insert(TargetUid::Track(track.uid.get()), Default::default());
+            if let Some(uid) = track.uid {
+                target_tags.insert(TargetUid::Track(uid.get()), Default::default());
+            }
         })
     }
 }
@@ -1229,8 +1238,15 @@ impl EbmlElement<MkvSchema> for CuesElement {
         while let Some(child) = it.next_header()? {
             match child.element_type() {
                 MkvElement::CuePoint => {
-                    // Mandatory element.
-                    points.push(it.read_master_element()?);
+                    // Mandatory element. Skip an incomplete cue point.
+                    let point = it.read_master_element::<CuePointElement>()?;
+                    let complete = point.time.is_some()
+                        && point.positions.as_ref().is_some_and(|positions| {
+                            positions.track.is_some() && positions.cluster_pos.is_some()
+                        });
+                    if complete {
+                        points.push(point);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -1247,8 +1263,8 @@ impl EbmlElement<MkvSchema> for CuesElement {
 #[derive(Debug)]
 pub(crate) struct CuePointElement {
     /// Time in segment ticks.
-    pub(crate) time: SegmentTicks,
-    pub(crate) positions: CueTrackPositionsElement,
+    pub(crate) time: Option<SegmentTicks>,
+    pub(crate) positions: Option<CueTrackPositionsElement>,
 }
 
 impl EbmlElement<MkvSchema> for CuePointElement {
@@ -1275,18 +1291,22 @@ impl EbmlElement<MkvSchema> for CuePointElement {
             }
         }
 
-        Ok(Self {
-            time: time.ok_or(EbmlError::ElementError("mkv: missing time in cue"))?,
-            positions: positions.ok_or(EbmlError::ElementError("mkv: missing positions in cue"))?,
-        })
+        if time.is_none() {
+            log::warn!("missing time in cue, skipping cue point");
+        }
+        else if positions.is_none() {
+            log::warn!("missing positions in cue, skipping cue point");
+        }
+
+        Ok(Self { time, positions })
     }
 }
 
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct CueTrackPositionsElement {
-    pub(crate) track: NonZeroU64,
-    pub(crate) cluster_pos: u64,
+    pub(crate) track: Option<NonZeroU64>,
+    pub(crate) cluster_pos: Option<u64>,
     pub(crate) cluster_rel_pos: Option<u64>,
 }
 
@@ -1328,13 +1348,14 @@ impl EbmlElement<MkvSchema> for CueTrackPositionsElement {
                 }
             }
         }
-        Ok(Self {
-            track: track
-                .ok_or(EbmlError::ElementError("mkv: missing track in cue track positions"))?,
-            cluster_pos: cluster_pos
-                .ok_or(EbmlError::ElementError("mkv: missing position in cue track positions"))?,
-            cluster_rel_pos,
-        })
+        if track.is_none() {
+            log::warn!("missing track in cue track positions, skipping cue position");
+        }
+        else if cluster_pos.is_none() {
+            log::warn!("missing position in cue track positions, skipping cue position");
+        }
+
+        Ok(Self { track, cluster_pos, cluster_rel_pos })
     }
 }
 
@@ -1620,7 +1641,10 @@ impl EbmlElement<MkvSchema> for TagElement {
                     targets = Some(it.read_master_element::<TargetsElement>()?);
                 }
                 MkvElement::SimpleTag => {
-                    simple_tags.push(it.read_master_element::<SimpleTagElement>()?);
+                    let simple_tag = it.read_master_element::<SimpleTagElement>()?;
+                    if simple_tag.name.is_some() {
+                        simple_tags.push(simple_tag);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -1734,7 +1758,7 @@ impl EbmlElement<MkvSchema> for TargetsElement {
 
 #[derive(Debug)]
 pub(crate) struct SimpleTagElement {
-    pub(crate) name: Box<str>,
+    pub(crate) name: Option<Box<str>>,
     pub(crate) value: Option<RawValue>,
     #[allow(dead_code)]
     pub(crate) is_default: bool,
@@ -1785,7 +1809,10 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
                     // Simple tag elements exist at a depth >= 3. Only support 3 levels of nesting
                     // as this is enough to support Matroska's standardized tagging scheme.
                     if hdr.depth() < 6 {
-                        sub_tags.push(it.read_master_element::<SimpleTagElement>()?);
+                        let sub_tag = it.read_master_element::<SimpleTagElement>()?;
+                        if sub_tag.name.is_some() {
+                            sub_tags.push(sub_tag);
+                        }
                     }
                 }
                 other => {
@@ -1795,8 +1822,12 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
             }
         }
 
+        if name.is_none() {
+            log::warn!("missing tag name, leaving out tag");
+        }
+
         Ok(Self {
-            name: name.ok_or(EbmlError::ElementError("mkv: missing tag name"))?.into_boxed_str(),
+            name: name.map(|it| it.into_boxed_str()),
             value,
             lang,
             lang_bcp47,
@@ -1808,11 +1839,11 @@ impl EbmlElement<MkvSchema> for SimpleTagElement {
 
 #[derive(Debug)]
 pub(crate) struct AttachedFileElement {
-    pub(crate) uid: NonZeroU64,
-    pub(crate) name: String,
+    pub(crate) uid: Option<NonZeroU64>,
+    pub(crate) name: Option<String>,
     pub(crate) desc: Option<String>,
-    pub(crate) media_type: String,
-    pub(crate) data: Box<[u8]>,
+    pub(crate) media_type: Option<String>,
+    pub(crate) data: Option<Box<[u8]>>,
 }
 
 impl EbmlElement<MkvSchema> for AttachedFileElement {
@@ -1857,14 +1888,20 @@ impl EbmlElement<MkvSchema> for AttachedFileElement {
             }
         }
 
-        Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing attached file uid"))?,
-            name: name.ok_or(EbmlError::ElementError("mkv: missing attached file name"))?,
-            desc,
-            media_type: media_type
-                .ok_or(EbmlError::ElementError("mkv: missing attached file media-type"))?,
-            data: data.ok_or(EbmlError::ElementError("mkv: missing attached file data"))?,
-        })
+        if uid.is_none() {
+            log::warn!("missing attached file uid, keeping attachment without a uid");
+        }
+        if name.is_none() {
+            log::warn!("missing attached file name, leaving out attachment");
+        }
+        if media_type.is_none() {
+            log::warn!("missing attached file media-type, leaving out attachment");
+        }
+        if data.is_none() {
+            log::warn!("missing attached file data, leaving out attachment");
+        }
+
+        Ok(Self { uid, name, desc, media_type, data })
     }
 }
 
@@ -1882,7 +1919,10 @@ impl EbmlElement<MkvSchema> for AttachmentsElement {
         while let Some(header) = it.next_header()? {
             match header.element_type() {
                 MkvElement::AttachedFile => {
-                    attached_files.push(it.read_master_element::<AttachedFileElement>()?);
+                    let file = it.read_master_element::<AttachedFileElement>()?;
+                    if file.name.is_some() && file.media_type.is_some() && file.data.is_some() {
+                        attached_files.push(file);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -1898,7 +1938,9 @@ impl EbmlElement<MkvSchema> for AttachmentsElement {
 impl AttachmentsElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
         self.attached_files.iter().for_each(|file| {
-            target_tags.insert(TargetUid::Attachment(file.uid.get()), Default::default());
+            if let Some(uid) = file.uid {
+                target_tags.insert(TargetUid::Attachment(uid.get()), Default::default());
+            }
         })
     }
 
@@ -1908,10 +1950,10 @@ impl AttachmentsElement {
             .into_iter()
             .map(|file| {
                 Attachment::File(FileAttachment {
-                    name: file.name,
+                    name: file.name.unwrap_or_default(),
                     description: file.desc,
-                    media_type: Some(file.media_type),
-                    data: file.data,
+                    media_type: file.media_type,
+                    data: file.data.unwrap_or_default(),
                 })
             })
             .collect()
@@ -2011,10 +2053,16 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
                     is_ordered = it.read_u64_default(0)? == 1;
                 }
                 MkvElement::EditionDisplay => {
-                    display.push(it.read_master_element::<EditionDisplayElement>()?)
+                    let item = it.read_master_element::<EditionDisplayElement>()?;
+                    if item.name.is_some() {
+                        display.push(item);
+                    }
                 }
                 MkvElement::ChapterAtom => {
-                    chapters.push(it.read_master_element::<ChapterAtomElement>()?)
+                    let chapter = it.read_master_element::<ChapterAtomElement>()?;
+                    if chapter.time_start.is_some() {
+                        chapters.push(chapter);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -2061,7 +2109,7 @@ impl EditionEntryElement {
                 sub_fields.push(RawTagSubField::new(EDITION_TITLE_LANGUAGE_BCP47, lang));
             }
 
-            let title = Arc::new(display.name);
+            let title = Arc::new(display.name.unwrap_or_default());
 
             let raw = RawTag::new_with_sub_fields(
                 "ChapString",
@@ -2087,7 +2135,7 @@ impl EditionEntryElement {
 
 #[derive(Debug)]
 pub(crate) struct EditionDisplayElement {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) lang_bcp47: Option<String>,
 }
 
@@ -2115,20 +2163,21 @@ impl EbmlElement<MkvSchema> for EditionDisplayElement {
             }
         }
 
-        Ok(Self {
-            name: name.ok_or(EbmlError::ElementError("mkv: missing edition display name"))?,
-            lang_bcp47,
-        })
+        if name.is_none() {
+            log::warn!("missing edition display name, leaving out edition display");
+        }
+
+        Ok(Self { name, lang_bcp47 })
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct ChapterAtomElement {
-    pub(crate) uid: NonZeroU64,
+    pub(crate) uid: Option<NonZeroU64>,
     #[allow(dead_code)]
     pub(crate) is_enabled: bool,
     pub(crate) is_hidden: bool,
-    pub(crate) time_start: MatroskaTicks,
+    pub(crate) time_start: Option<MatroskaTicks>,
     pub(crate) time_end: Option<MatroskaTicks>,
     pub(crate) skip_type: Option<u8>,
     pub(crate) display: Box<[ChapterDisplayElement]>,
@@ -2175,8 +2224,11 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
                     is_hidden = it.read_u64_default(0)? == 1;
                 }
                 MkvElement::ChapterDisplay => {
-                    // Non-mandatory element.
-                    display.push(it.read_master_element::<ChapterDisplayElement>()?);
+                    // Non-mandatory element. Skip a display without a name.
+                    let item = it.read_master_element::<ChapterDisplayElement>()?;
+                    if item.name.is_some() {
+                        display.push(item);
+                    }
                 }
                 MkvElement::ChapterSkipType => {
                     // Non-mandatory element. No schema-defined default.
@@ -2186,7 +2238,10 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
                     };
                 }
                 MkvElement::ChapterAtom => {
-                    chapters.push(it.read_master_element::<ChapterAtomElement>()?);
+                    let chapter = it.read_master_element::<ChapterAtomElement>()?;
+                    if chapter.time_start.is_some() {
+                        chapters.push(chapter);
+                    }
                 }
                 other => {
                     // Unexpected child element.
@@ -2195,12 +2250,18 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
             }
         }
 
+        if uid.is_none() {
+            log::warn!("missing chapter uid, keeping chapter without a uid");
+        }
+        if time_start.is_none() {
+            log::warn!("missing chapter atom time start, leaving out chapter");
+        }
+
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing chapter uid"))?,
+            uid,
             is_enabled,
             is_hidden,
-            time_start: time_start
-                .ok_or(EbmlError::ElementError("mkv: missing chapter atom time start"))?,
+            time_start,
             time_end,
             skip_type,
             display: display.into_boxed_slice(),
@@ -2211,8 +2272,10 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
 
 impl ChapterAtomElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
-        // Append chapter UID.
-        target_tags.insert(TargetUid::Chapter(self.uid.get()), Default::default());
+        // Append chapter UID, if present.
+        if let Some(uid) = self.uid {
+            target_tags.insert(TargetUid::Chapter(uid.get()), Default::default());
+        }
         // Append chapter UIDs.
         self.chapters.iter().for_each(|chapter| chapter.get_target_uids(target_tags));
     }
@@ -2222,8 +2285,9 @@ impl ChapterAtomElement {
         target_tags: &mut TargetTagsMap,
     ) -> ChapterGroupItem {
         // Take the vector of any tags associated with this chapter, if any.
-        let mut tags = target_tags
-            .remove(&TargetUid::Chapter(self.uid.get()))
+        let mut tags = self
+            .uid
+            .and_then(|uid| target_tags.remove(&TargetUid::Chapter(uid.get())))
             .unwrap_or_else(|| Vec::with_capacity(self.display.len()));
 
         // Chapter title tags.
@@ -2246,7 +2310,7 @@ impl ChapterAtomElement {
                 }
             }
 
-            let title = Arc::new(display.name);
+            let title = Arc::new(display.name.unwrap_or_default());
 
             let raw = RawTag::new_with_sub_fields(
                 "ChapString",
@@ -2263,7 +2327,7 @@ impl ChapterAtomElement {
         }
 
         let chapter = Chapter {
-            start_time: Time::from_nanos_u64(self.time_start.get()),
+            start_time: Time::from_nanos_u64(self.time_start.unwrap_or_default().get()),
             end_time: self.time_end.map(|t| Time::from_nanos_u64(t.get())),
             start_byte: None,
             end_byte: None,
@@ -2309,7 +2373,7 @@ impl ChapterAtomElement {
 
 #[derive(Debug)]
 pub(crate) struct ChapterDisplayElement {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) lang: String,
     pub(crate) lang_bcp47: Option<String>,
     pub(crate) country: Option<String>,
@@ -2352,11 +2416,10 @@ impl EbmlElement<MkvSchema> for ChapterDisplayElement {
         // Populate missing or empty mandatory elements with defaults.
         let lang = lang.unwrap_or_else(|| "eng".into());
 
-        Ok(Self {
-            name: name.ok_or(EbmlError::ElementError("mkv: missing chapter display name"))?,
-            lang,
-            lang_bcp47,
-            country,
-        })
+        if name.is_none() {
+            log::warn!("missing chapter display name, leaving out chapter display");
+        }
+
+        Ok(Self { name, lang, lang_bcp47, country })
     }
 }

@@ -36,26 +36,38 @@ pub fn make_raw_tags(tag: SimpleTagElement, ctx: &TagContext, out: &mut Vec<RawT
     //   SAMPLE    -> <TARGET>@SAMPLE/<SUB-TAG>
     //   COUNTRY   -> <TARGET>@<SUB-TAG> (with COUNTRY sub-field)
     let mut path = get_target_path(ctx);
+    let Some(name) = tag.name.as_deref()
+    else {
+        return;
+    };
 
-    if tag.name.eq_ignore_ascii_case("ORIGINAL") || tag.name.eq_ignore_ascii_case("SAMPLE") {
+    if name.eq_ignore_ascii_case("ORIGINAL") || name.eq_ignore_ascii_case("SAMPLE") {
         // ORIGINAL and SAMPLE tags are parent tags. Flatten the hierarchy.
-        path.push_str(&tag.name);
+        path.push_str(name);
         // Generate tags.
         for tag in tag.sub_tags {
-            let path = format!("{}/{}", path, tag.name);
+            let Some(sub_name) = tag.name.as_deref()
+            else {
+                continue;
+            };
+            let path = format!("{}/{}", path, sub_name);
             make_raw_tag(path, tag, out);
         }
     }
-    else if tag.name.eq_ignore_ascii_case("COUNTRY") {
+    else if name.eq_ignore_ascii_case("COUNTRY") {
         // COUNTRY tag is a parent tag, but a COUNTRY sub-field will be used instead.
         for tag in tag.sub_tags {
-            let path = format!("{}/{}", path, tag.name);
+            let Some(sub_name) = tag.name.as_deref()
+            else {
+                continue;
+            };
+            let path = format!("{}/{}", path, sub_name);
             make_raw_tag(path, tag, out);
         }
     }
     else {
         // Non-parent tag.
-        path.push_str(&tag.name);
+        path.push_str(name);
         make_raw_tag(path, tag, out);
     }
 }
@@ -102,10 +114,14 @@ pub fn make_raw_tag(path: String, tag: SimpleTagElement, out: &mut Vec<RawTag>) 
     // sub-fields or the main tag. However, the SORT_WITH nested sub-tag must be mapped as an
     // additional tag.
     for sub_tag in tag.sub_tags {
-        match sub_tag.name.as_ref() {
+        let Some(sub_name) = sub_tag.name
+        else {
+            continue;
+        };
+        match sub_name.as_ref() {
             "URL" | "EMAIL" | "ADDRESS" | "FAX" | "PHONE" | "INSTRUMENTS" | "CHARACTER" => {
                 if let Some(RawValue::String(value)) = sub_tag.value {
-                    sub_fields.push(RawTagSubField::new(sub_tag.name, value));
+                    sub_fields.push(RawTagSubField::new(sub_name, value));
                 }
             }
             "SORT_WITH" => {
