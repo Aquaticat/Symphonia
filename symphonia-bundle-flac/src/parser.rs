@@ -353,6 +353,8 @@ impl PacketParser {
         let mut pos = 1;
 
         // Read until the next frame header is found, or an IO error such as EOF.
+        let mut found_next = false;
+
         let size = 'found: loop {
             // Find the next frame header. Start by searching for the sync preamble.
             while let Some((offset, sync)) = scan_for_sync_preamble(&buf[pos..end]) {
@@ -374,6 +376,7 @@ impl PacketParser {
                             // word of the frame header.
                             reader.seek_buffered_rev(end - size);
 
+                            found_next = true;
                             break 'found size;
                         }
                     }
@@ -420,6 +423,11 @@ impl PacketParser {
 
         // Truncate the buffer at the start of the new frame header.
         buf.truncate(size);
+
+        // The last frame ends at the end of the stream. A 128-byte ID3v1 tag may follow it.
+        if !found_next && buf.len() > 128 && &buf[buf.len() - 128..buf.len() - 125] == b"TAG" {
+            buf.truncate(buf.len() - 128);
+        }
 
         Ok(Some(Fragment::new(buf.into_boxed_slice())))
     }
