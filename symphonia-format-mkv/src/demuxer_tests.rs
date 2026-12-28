@@ -7,7 +7,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use symphonia_core::errors::{Error, SeekErrorKind};
 use symphonia_core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -240,7 +240,7 @@ fn build_full(layout: Layout, extra: &[u8], second_offset: Option<i16>) -> Inven
 struct CountedSource {
     bytes: Vec<u8>,
     position: usize,
-    read_bytes: Arc<AtomicU64>,
+    read_bytes: Arc<AtomicUsize>,
 }
 
 impl Read for CountedSource {
@@ -249,7 +249,7 @@ impl Read for CountedSource {
         let count = left.min(into.len());
         into[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
         self.position += count;
-        self.read_bytes.fetch_add(count as u64, Ordering::Relaxed);
+        self.read_bytes.fetch_add(count, Ordering::Relaxed);
         Ok(count)
     }
 }
@@ -287,7 +287,7 @@ fn open_bytes(bytes: &[u8]) -> MkvReader<'static> {
     open(CountedSource {
         bytes: bytes.to_vec(),
         position: 0,
-        read_bytes: Arc::new(AtomicU64::new(0)),
+        read_bytes: Arc::new(AtomicUsize::new(0)),
     })
 }
 
@@ -477,7 +477,7 @@ fn a_middle_seek_with_cues_reads_only_a_few_clusters() {
         timestamp_scale: 1_000_000,
     };
     let invented = build(layout);
-    let read_bytes = Arc::new(AtomicU64::new(0));
+    let read_bytes = Arc::new(AtomicUsize::new(0));
     let source =
         CountedSource { bytes: invented.bytes, position: 0, read_bytes: Arc::clone(&read_bytes) };
     let mut reader = open(source);
@@ -489,7 +489,7 @@ fn a_middle_seek_with_cues_reads_only_a_few_clusters() {
     assert!(landed.actual_ts.get() <= 32_500, "landed at {}", landed.actual_ts.get());
     let read = read_bytes.load(Ordering::Relaxed);
     assert!(
-        read <= 8 * invented.cluster_bytes as u64,
+        read <= 8 * invented.cluster_bytes,
         "read {read} bytes for a {}-byte cluster",
         invented.cluster_bytes
     );
@@ -625,7 +625,7 @@ fn a_queued_laced_frame_before_the_last_seen_frame_answers_without_reading() {
         timestamp_scale: 1_000_000,
     };
     let file = build(layout).bytes;
-    let read_bytes = Arc::new(AtomicU64::new(0));
+    let read_bytes = Arc::new(AtomicUsize::new(0));
     let source = CountedSource { bytes: file, position: 0, read_bytes: Arc::clone(&read_bytes) };
     let mut reader = open(source);
     read_until(&mut reader, 2445);
@@ -650,7 +650,7 @@ fn a_forward_seek_without_cues_from_the_middle_does_not_reread_clusters() {
         timestamp_scale: 1_000_000,
     };
     let invented = build(layout);
-    let read_bytes = Arc::new(AtomicU64::new(0));
+    let read_bytes = Arc::new(AtomicUsize::new(0));
     let source =
         CountedSource { bytes: invented.bytes, position: 0, read_bytes: Arc::clone(&read_bytes) };
     let mut reader = open(source);
@@ -664,7 +664,7 @@ fn a_forward_seek_without_cues_from_the_middle_does_not_reread_clusters() {
     assert!(landed.actual_ts.get() <= 45_000, "landed at {}", landed.actual_ts.get());
     let read = read_bytes.load(Ordering::Relaxed);
     assert!(
-        read <= 20 * invented.cluster_bytes as u64,
+        read <= 20 * invented.cluster_bytes,
         "read {read} bytes for a {}-byte cluster",
         invented.cluster_bytes
     );
@@ -681,7 +681,7 @@ fn a_second_track_further_on_does_not_cloud_the_decision() {
         timestamp_scale: 1_000_000,
     };
     let invented = build_two_tracks(layout, 500);
-    let read_bytes = Arc::new(AtomicU64::new(0));
+    let read_bytes = Arc::new(AtomicUsize::new(0));
     let source =
         CountedSource { bytes: invented.bytes, position: 0, read_bytes: Arc::clone(&read_bytes) };
     let mut reader = open(source);
@@ -695,7 +695,7 @@ fn a_second_track_further_on_does_not_cloud_the_decision() {
     assert!(landed.actual_ts.get() <= 32_800, "landed at {}", landed.actual_ts.get());
     let read = read_bytes.load(Ordering::Relaxed);
     assert!(
-        read <= 16 * invented.cluster_bytes as u64,
+        read <= 16 * invented.cluster_bytes,
         "read {read} bytes for a {}-byte cluster",
         invented.cluster_bytes
     );
