@@ -1,13 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - master
-      - main
-      - "rel-*"
-      - "dev-*"
-  pull_request: {}
+  push: {}
+  workflow_dispatch: {}
 
 jobs:
   check:
