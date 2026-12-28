@@ -289,13 +289,15 @@ pub(crate) struct EbmlIterator<R: ReadEbml, S: EbmlSchema> {
     current: Option<EbmlElementHeader<S>>,
     /// The length of the container, if known.
     len: Option<u64>,
+    /// Whether the last header read reached the end of the stream before reading any byte.
+    eof_at_boundary: bool,
 }
 
 impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     pub(crate) fn new(reader: R, schema: S, len: Option<u64>) -> Self {
         // Pre-allocate the iteration stack.
         let stack = Vec::with_capacity(S::MAX_DEPTH);
-        Self { reader, schema, stack, current: None, len }
+        Self { reader, schema, stack, current: None, len, eof_at_boundary: false }
     }
 
     /// Get a reference to the schema being used by the EBML reader.
@@ -325,6 +327,18 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     #[allow(dead_code)]
     pub(crate) fn current(&self) -> Option<&EbmlElementHeader<S>> {
         self.current.as_ref()
+    }
+
+    /// Returns whether the last header read reached the end of the stream before reading any byte.
+    pub(crate) fn eof_at_boundary(&self) -> bool {
+        self.eof_at_boundary
+    }
+
+    /// Returns whether the reader is inside an element whose declared end lies beyond the current
+    /// position.
+    pub(crate) fn has_unfinished_parent(&self) -> bool {
+        let pos = self.reader.pos();
+        self.stack.iter().any(|parent| parent.end().is_some_and(|end| end > pos))
     }
 
     /// Get the current depth in the EBML document.
@@ -460,6 +474,8 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
     ///
     /// Discards any unread data from the previous element.
     pub(crate) fn next_header(&mut self) -> Result<Option<&EbmlElementHeader<S>>> {
+        self.eof_at_boundary = false;
+
         // Consume the current element if it has a known size, and skip past any remaining unread
         // data.
         if let Some(elem) = self.current.take() {
@@ -515,6 +531,12 @@ impl<R: ReadEbml, S: EbmlSchema> EbmlIterator<R, S> {
         let header = match EbmlElementHeader::read(&mut self.reader, depth, &self.schema) {
             Ok(header) => header,
             Err(err) => {
+                self.eof_at_boundary = self.reader.pos() == header_pos
+                    && matches!(
+                        &err,
+                        EbmlError::IoError(io_err)
+                            if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+                    );
                 self.reader.seek_buffered(header_pos);
                 return Err(err);
             }

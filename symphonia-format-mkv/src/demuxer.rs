@@ -121,6 +121,8 @@ pub struct MkvReader<'s> {
     /// Iterator state and cluster state at the start of the first cluster.
     start_state: EbmlIteratorState<MkvSchema>,
     start_cluster: Option<ClusterState>,
+    /// Whether the Segment element has an unknown size.
+    unknown_size_segment: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -159,8 +161,10 @@ impl<'s> MkvReader<'s> {
         }
 
         // Read the root element, Segment.
-        let segment_pos = match it.next_header()? {
-            Some(elem) if elem.element_type() == MkvElement::Segment => elem.data_pos(),
+        let (segment_pos, unknown_size_segment) = match it.next_header()? {
+            Some(elem) if elem.element_type() == MkvElement::Segment => {
+                (elem.data_pos(), elem.size().is_none())
+            }
             _ => return unsupported_error("mkv: missing segment element"),
         };
 
@@ -468,6 +472,7 @@ impl<'s> MkvReader<'s> {
             last_frames: HashMap::new(),
             start_state,
             start_cluster,
+            unknown_size_segment,
         })
     }
 
@@ -500,6 +505,12 @@ impl<'s> MkvReader<'s> {
         tb: TimeBase,
         ts: Timestamp,
     ) -> Result<SeekedTo> {
+        // Save the iterator, cluster, queued frame, and last frame states to restore on error.
+        let iter_state = self.iter.save_state();
+        let cluster_state = self.current_cluster;
+        let last_frames = self.last_frames.clone();
+        let mut frames = std::mem::take(&mut self.frames);
+
         // Once the end was reached the iterator has left the Segment hierarchy. Seek from the
         // first cluster again.
         if self.iter.parent().is_none() {
@@ -507,12 +518,6 @@ impl<'s> MkvReader<'s> {
             self.current_cluster = self.start_cluster;
             self.last_frames.clear();
         }
-
-        // Save the iterator, cluster, queued frame, and last frame states to restore on error.
-        let iter_state = self.iter.save_state();
-        let cluster_state = self.current_cluster;
-        let last_frames = self.last_frames.clone();
-        let mut frames = std::mem::take(&mut self.frames);
 
         match self.seek_track_by_ts(id, tb, ts, &mut frames) {
             Err(err) => {
@@ -644,7 +649,34 @@ impl<'s> MkvReader<'s> {
         self.seek_track_by_ts_forward(id, ts)
     }
 
+    /// Ends iteration at the end of an unknown-size Segment once the first cluster was seen.
+    fn end_at_eof(&mut self) -> Result<()> {
+        while self.iter.parent().is_some() {
+            self.iter.pop_element()?;
+        }
+        self.current_cluster = None;
+        Ok(())
+    }
+
     fn next_element(&mut self) -> Result<bool> {
+        match self.read_next_element() {
+            Err(Error::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof
+                    && self.unknown_size_segment
+                    && self.start_cluster.is_some() =>
+            {
+                let truncated = !self.iter.eof_at_boundary() || self.iter.has_unfinished_parent();
+                if truncated {
+                    warn!("truncated matroska element at end of stream");
+                }
+                self.end_at_eof()?;
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    fn read_next_element(&mut self) -> Result<bool> {
         match self.iter.next_header()? {
             None => {
                 // The EBML iterator has consumed all child elements at the current level of the

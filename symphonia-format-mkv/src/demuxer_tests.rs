@@ -1152,3 +1152,190 @@ fn mkv_empty_info_title_is_none() {
     let mut reader = open_bytes(&file);
     assert!(title_values(&mut reader).is_empty());
 }
+/// Patches the eight-byte size of every element with `id` to the unknown-size value.
+fn patch_size_unknown(bytes: &mut [u8], id: &[u8]) {
+    let mut start = 0;
+    while let Some(offset) = bytes[start..].windows(id.len()).position(|window| window == id) {
+        let at = start + offset + id.len();
+        debug_assert_eq!(bytes[at], 0x01);
+        bytes[at..at + 8].copy_from_slice(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        start = at + 8;
+    }
+}
+
+/// Builds an invented file whose Segment has an unknown size.
+fn unknown_size_segment_file(layout: Layout) -> Vec<u8> {
+    let mut bytes = build(layout).bytes;
+    patch_size_unknown(&mut bytes, &[0x18, 0x53, 0x80, 0x67]);
+    bytes
+}
+
+fn count_packets_to_end(reader: &mut MkvReader<'_>) -> usize {
+    let mut count = 0;
+    while reader.next_packet().expect("a packet or the end").is_some() {
+        count += 1;
+    }
+    count
+}
+
+fn sound_layout_unknown(clusters: usize) -> Layout {
+    Layout {
+        clusters,
+        cues: Cues::None,
+        laces: 1,
+        rate: 1000,
+        channels: 1,
+        timestamp_scale: 1_000_000,
+    }
+}
+
+#[test]
+fn mkv_unknown_size_segment_ends_at_eof() {
+    let bytes = unknown_size_segment_file(sound_layout_unknown(3));
+    let mut reader = open_bytes(&bytes);
+    assert_eq!(count_packets_to_end(&mut reader), 300);
+}
+
+#[test]
+fn mkv_unknown_size_segment_ends_after_a_cut_off_last_block() {
+    let mut bytes = unknown_size_segment_file(sound_layout_unknown(3));
+    bytes.truncate(bytes.len() - 5);
+    let mut reader = open_bytes(&bytes);
+    assert_eq!(count_packets_to_end(&mut reader), 299);
+}
+
+#[test]
+fn mkv_clusters_of_unknown_size_end_at_eof() {
+    let mut bytes = build(sound_layout_unknown(3)).bytes;
+    patch_size_unknown(&mut bytes, &[0x18, 0x53, 0x80, 0x67]);
+    patch_size_unknown(&mut bytes, &[0x1f, 0x43, 0xb6, 0x75]);
+    let mut reader = open_bytes(&bytes);
+    assert_eq!(count_packets_to_end(&mut reader), 300);
+}
+
+#[test]
+fn a_seek_back_after_an_unknown_size_segment_eof_lands() {
+    for cut in [0, 5] {
+        let mut bytes = unknown_size_segment_file(sound_layout_unknown(4));
+        bytes.truncate(bytes.len() - cut);
+        let mut reader = open_bytes(&bytes);
+        count_packets_to_end(&mut reader);
+        let landed = reader
+            .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(1500), track_id: 1 })
+            .expect("the seek after an unknown-size segment end lands");
+        assert!(landed.actual_ts.get() <= 1500, "landed at {} for 1500", landed.actual_ts.get());
+        read_from_place(&mut reader, 1500);
+    }
+}
+
+#[test]
+fn a_place_after_the_end_of_an_unknown_size_segment_is_refused() {
+    let bytes = unknown_size_segment_file(sound_layout_unknown(4));
+    let mut reader = open_bytes(&bytes);
+    count_packets_to_end(&mut reader);
+    let refused = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(7000), track_id: 1 });
+    assert!(
+        matches!(refused, Err(Error::SeekError(SeekErrorKind::OutOfRange))),
+        "a place after the end answered {refused:?}"
+    );
+    assert!(
+        reader.next_packet().expect("the reader is still at the end").is_none(),
+        "a refused seek moved the reader away from the end"
+    );
+    let landed = reader
+        .seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(500), track_id: 1 })
+        .expect("the seek after a refused place lands");
+    assert!(landed.actual_ts.get() <= 500, "landed at {}", landed.actual_ts.get());
+    read_from_place(&mut reader, 500);
+}
+
+/// A stream that does not report its length, as a pipe does.
+struct SizelessSource {
+    bytes: Vec<u8>,
+    position: usize,
+}
+
+impl Read for SizelessSource {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.bytes.len().saturating_sub(self.position);
+        let count = left.min(into.len());
+        into[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+impl Seek for SizelessSource {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let next = match from {
+            SeekFrom::Start(at) => at as i64,
+            SeekFrom::Current(by) => self.position as i64 + by,
+            SeekFrom::End(by) => self.bytes.len() as i64 + by,
+        };
+        self.position = usize::try_from(next.max(0)).unwrap_or(self.bytes.len());
+        Ok(self.position as u64)
+    }
+}
+
+impl MediaSource for SizelessSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
+fn open_pipe(bytes: &[u8]) -> MkvReader<'static> {
+    let stream = MediaSourceStream::new(
+        Box::new(SizelessSource { bytes: bytes.to_vec(), position: 0 }),
+        Default::default(),
+    );
+    MkvReader::try_new(stream, FormatOptions::default()).expect("the invented pipe opens")
+}
+
+#[test]
+fn mkv_unknown_size_segment_on_a_sizeless_stream_ends_at_eof() {
+    let bytes = unknown_size_segment_file(sound_layout_unknown(3));
+    let mut reader = open_pipe(&bytes);
+    assert_eq!(count_packets_to_end(&mut reader), 300);
+    assert!(reader.next_packet().expect("the end repeats").is_none());
+}
+
+#[test]
+fn a_known_size_segment_cut_off_still_errors() {
+    let mut bytes = build(sound_layout_unknown(3)).bytes;
+    bytes.truncate(bytes.len() - 5);
+    let mut reader = open_pipe(&bytes);
+    let mut count = 0;
+    let result = loop {
+        match reader.next_packet() {
+            Ok(Some(_)) => count += 1,
+            other => break other,
+        }
+    };
+    assert_eq!(count, 299);
+    assert!(
+        matches!(
+            result,
+            Err(Error::IoError(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
+        ),
+        "a cut-off known-size segment answered {result:?}"
+    );
+}
+
+#[test]
+fn mkv_unknown_size_segment_without_a_cluster_still_errors_at_eof() {
+    let bytes = unknown_size_segment_file(sound_layout_unknown(0));
+    let mut reader = open_bytes(&bytes);
+    let result = reader.next_packet();
+    assert!(
+        matches!(
+            result,
+            Err(Error::IoError(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
+        ),
+        "a Segment before its first cluster answered {result:?}"
+    );
+}
