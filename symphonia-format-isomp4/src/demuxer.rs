@@ -442,6 +442,9 @@ impl<'s> IsoMp4Reader<'s> {
             return Ok(false);
         }
 
+        // Remember the last top-level atom in case the walk ends without a new segment.
+        let mut last_header = self.iter.pending().copied();
+
         // The inner reader of the atom iterator has been used/seeked around to read packets, so
         // resync the reader and iterator by seeking to the end of the current pending atom. Under
         // regular circumstances, no actual expensive seek operation is performed since the reader
@@ -455,7 +458,7 @@ impl<'s> IsoMp4Reader<'s> {
         // other atoms will be ignored.
         loop {
             let header = match self.iter.next_header() {
-                Ok(Some(header)) => header,
+                Ok(Some(header)) => *header,
                 Ok(None) => break,
                 // If fragmented, an EOF is the only way to truly detect the end of stream.
                 Err(AtomError::Other(Error::IoError(err)))
@@ -467,6 +470,8 @@ impl<'s> IsoMp4Reader<'s> {
                 // Passthrough other errors.
                 Err(err) => return Err(err.into()),
             };
+
+            last_header = Some(header);
 
             match header.atom_type() {
                 AtomType::MediaData => {
@@ -500,6 +505,12 @@ impl<'s> IsoMp4Reader<'s> {
                     trace!("skipping atom: {:?}.", header.atom_type());
                 }
             }
+        }
+
+        // If a top-level atom was pending, keep it pending so that samples can still be read and a
+        // later walk resumes at its end.
+        if let Some(header) = last_header {
+            self.iter.restart_atom(header);
         }
 
         // If no atoms were returned above, then the end-of-stream has been reached.
@@ -790,7 +801,11 @@ mod tests {
     }
 
     fn full_atom(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut payload = vec![0, 0, 0, 0];
+        full_atom_flags(tag, 0, body)
+    }
+
+    fn full_atom_flags(tag: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut payload = flags.to_be_bytes().to_vec();
         payload.extend_from_slice(body);
         atom(tag, &payload)
     }
@@ -914,6 +929,145 @@ mod tests {
         file
     }
 
+    fn fragmented_moof(seq: u32, data_offset: u32) -> Vec<u8> {
+        let mut mfhd = Vec::new();
+        push_u32(&mut mfhd, seq);
+        let mfhd = full_atom(b"mfhd", &mfhd);
+
+        let mut tfhd = Vec::new();
+        push_u32(&mut tfhd, 1);
+        let tfhd = full_atom(b"tfhd", &tfhd);
+
+        let mut trun = Vec::new();
+        push_u32(&mut trun, 2);
+        push_u32(&mut trun, data_offset);
+        let trun = full_atom_flags(b"trun", 0x1, &trun);
+
+        let traf = atom(b"traf", &[tfhd, trun].concat());
+        atom(b"moof", &[mfhd, traf].concat())
+    }
+
+    fn fragmented_fragment(seq: u32, data: &[u8]) -> Vec<u8> {
+        let moof_len = fragmented_moof(seq, 0).len();
+        let mut out = fragmented_moof(seq, (moof_len + 8) as u32);
+        out.extend_from_slice(&atom(b"mdat", data));
+        out
+    }
+
+    fn test_fragmented_m4a() -> Vec<u8> {
+        let mut ftyp = Vec::new();
+        ftyp.extend_from_slice(b"M4A ");
+        ftyp.extend_from_slice(&[0; 4]);
+        ftyp.extend_from_slice(b"M4A isom");
+
+        let mut mvhd = Vec::new();
+        push_u32(&mut mvhd, 0);
+        push_u32(&mut mvhd, 0);
+        push_u32(&mut mvhd, 1000);
+        push_u32(&mut mvhd, 2000);
+        push_u32(&mut mvhd, 0x0001_0000);
+        push_u16(&mut mvhd, 0x0100);
+        mvhd.extend_from_slice(&[0; 10]);
+
+        let mut tkhd = Vec::new();
+        push_u32(&mut tkhd, 0);
+        push_u32(&mut tkhd, 0);
+        push_u32(&mut tkhd, 1);
+        push_u32(&mut tkhd, 0);
+        push_u32(&mut tkhd, 2000);
+        tkhd.extend_from_slice(&[0; 8]);
+        push_u16(&mut tkhd, 0);
+        push_u16(&mut tkhd, 0);
+        push_u16(&mut tkhd, 0x0100);
+        tkhd.extend_from_slice(&[0; 4]);
+
+        let mut mdhd = Vec::new();
+        push_u32(&mut mdhd, 0);
+        push_u32(&mut mdhd, 0);
+        push_u32(&mut mdhd, 1000);
+        push_u32(&mut mdhd, 2000);
+        push_u16(&mut mdhd, 0x55c4);
+        push_u16(&mut mdhd, 0);
+
+        let mut hdlr = Vec::new();
+        hdlr.extend_from_slice(&[0; 4]);
+        hdlr.extend_from_slice(b"soun");
+        hdlr.extend_from_slice(&[0; 12]);
+        hdlr.push(0);
+
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&[0; 6]);
+        push_u16(&mut entry, 1);
+        push_u16(&mut entry, 0);
+        entry.extend_from_slice(&[0; 6]);
+        push_u16(&mut entry, 2);
+        push_u16(&mut entry, 16);
+        push_u16(&mut entry, 0);
+        push_u16(&mut entry, 0);
+        push_u32(&mut entry, 44100 << 16);
+
+        let mut stsd = Vec::new();
+        push_u32(&mut stsd, 0);
+        push_u32(&mut stsd, 1);
+        stsd.extend_from_slice(&atom(b".mp3", &entry));
+
+        let stts = vec![0, 0, 0, 0, 0, 0, 0, 0];
+
+        let mut stsc = Vec::new();
+        push_u32(&mut stsc, 0);
+        push_u32(&mut stsc, 1);
+        push_u32(&mut stsc, 1);
+        push_u32(&mut stsc, 4);
+        push_u32(&mut stsc, 1);
+
+        let mut stsz = Vec::new();
+        push_u32(&mut stsz, 0);
+        push_u32(&mut stsz, 4);
+        push_u32(&mut stsz, 0);
+
+        let stbl = atom(
+            b"stbl",
+            &[
+                atom(b"stsd", &stsd),
+                atom(b"stts", &stts),
+                atom(b"stsc", &stsc),
+                atom(b"stsz", &stsz),
+            ]
+            .concat(),
+        );
+
+        let minf = atom(b"minf", &[full_atom(b"smhd", &[0; 4]), stbl].concat());
+        let mdia = atom(
+            b"mdia",
+            &[
+                full_atom(b"mdhd", &mdhd),
+                full_atom(b"hdlr", &hdlr),
+                minf,
+            ]
+            .concat(),
+        );
+        let trak = atom(b"trak", &[full_atom(b"tkhd", &tkhd), mdia].concat());
+
+        let mut trex = Vec::new();
+        push_u32(&mut trex, 1);
+        push_u32(&mut trex, 1);
+        push_u32(&mut trex, 500);
+        push_u32(&mut trex, 4);
+        push_u32(&mut trex, 0);
+        let mvex = atom(b"mvex", &full_atom(b"trex", &trex));
+
+        let moov = atom(
+            b"moov",
+            &[full_atom(b"mvhd", &mvhd), trak, mvex].concat(),
+        );
+
+        let mut file = atom(b"ftyp", &ftyp);
+        file.extend_from_slice(&moov);
+        file.extend_from_slice(&fragmented_fragment(1, b"abcdefgh"));
+        file.extend_from_slice(&fragmented_fragment(2, b"ijklmnop"));
+        file
+    }
+
     #[test]
     fn mp4_seeks_and_reads_after_end() {
         let file = test_m4a(0);
@@ -938,5 +1092,31 @@ mod tests {
 
         let packet = reader.next_packet().unwrap().unwrap();
         assert_eq!(&packet.data[..], b"abcd");
+    }
+
+    #[test]
+    fn fragmented_mp4_seeks_and_reads_after_end() {
+        let file = test_fragmented_m4a();
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let mut reader = IsoMp4Reader::try_new(mss, FormatOptions::default()).unwrap();
+        let expected: Vec<Vec<u8>> =
+            [&b"abcd"[..], b"efgh", b"ijkl", b"mnop"].iter().map(|p| p.to_vec()).collect();
+
+        for round in 0..3 {
+            let mut got = Vec::new();
+            while let Some(packet) = reader.next_packet().unwrap() {
+                got.push(packet.data.to_vec());
+            }
+            assert_eq!(got, expected);
+
+            if round < 2 {
+                reader
+                    .seek(
+                        SeekMode::Accurate,
+                        SeekTo::Timestamp { ts: Timestamp::new(0), track_id: 1 },
+                    )
+                    .unwrap();
+            }
+        }
     }
 }
