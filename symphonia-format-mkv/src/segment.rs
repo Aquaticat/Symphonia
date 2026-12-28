@@ -2220,8 +2220,11 @@ impl EbmlElement<MkvSchema> for ChapterAtomElement {
                     is_hidden = it.read_u64_default(0)? == 1;
                 }
                 MkvElement::ChapterDisplay => {
-                    // Non-mandatory element.
-                    display.push(it.read_master_element::<ChapterDisplayElement>()?);
+                    // Non-mandatory element. Skip a display without a name.
+                    let item = it.read_master_element::<ChapterDisplayElement>()?;
+                    if item.name.is_some() {
+                        display.push(item);
+                    }
                 }
                 MkvElement::ChapterSkipType => {
                     // Non-mandatory element. No schema-defined default.
@@ -2303,7 +2306,7 @@ impl ChapterAtomElement {
                 }
             }
 
-            let title = Arc::new(display.name);
+            let title = Arc::new(display.name.unwrap_or_default());
 
             let raw = RawTag::new_with_sub_fields(
                 "ChapString",
@@ -2366,7 +2369,7 @@ impl ChapterAtomElement {
 
 #[derive(Debug)]
 pub(crate) struct ChapterDisplayElement {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) lang: String,
     pub(crate) lang_bcp47: Option<String>,
     pub(crate) country: Option<String>,
@@ -2409,11 +2412,10 @@ impl EbmlElement<MkvSchema> for ChapterDisplayElement {
         // Populate missing or empty mandatory elements with defaults.
         let lang = lang.unwrap_or_else(|| "eng".into());
 
-        Ok(Self {
-            name: name.ok_or(EbmlError::ElementError("mkv: missing chapter display name"))?,
-            lang,
-            lang_bcp47,
-            country,
-        })
+        if name.is_none() {
+            log::warn!("missing chapter display name, leaving out chapter display");
+        }
+
+        Ok(Self { name, lang, lang_bcp47, country })
     }
 }

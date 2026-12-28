@@ -784,3 +784,12 @@ fn mkv_chapter_without_start_opens_and_sounds() {
     let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
     opens_and_sounds(&file);
 }
+
+#[test]
+fn mkv_chapter_without_display_name_opens_and_sounds() {
+    let atom = chapter_atom(Some(7), Some(0), chapter_display(None));
+    let body = ebml(&[0x45, 0xb9], &atom);
+    let extra = chapters_extra(&body);
+    let file = build_with_extra(sound_layout(Cues::None), &extra).bytes;
+    opens_and_sounds(&file);
+}
