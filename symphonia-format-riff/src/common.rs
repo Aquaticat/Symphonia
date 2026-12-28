@@ -392,7 +392,7 @@ impl PacketInfo {
 
     pub fn get_byte_pos(&self, ts: Timestamp) -> Option<u64> {
         let frames = u64::try_from(ts.get()).ok()?;
-        let blocks = frames / self.frames_per_block.get();
+        let blocks = frames / self.frames_per_block;
         blocks.checked_mul(self.block_size.get())
     }
 }
